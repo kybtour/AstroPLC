@@ -1,0 +1,15 @@
+구분	항목	값
+설정	PM101_589	COM5
+설정	PM101_1064	COM6
+설정	PM101_BAUDRATE	115200
+설정	PM101_POLL_SECONDS	0.5
+설정	reference589	4.73
+설정	reference1064	4.3
+구분	목표투과율(%)	FOG2 초기출력(%)
+FOG2초기값	90	13
+FOG2초기값	80	15
+FOG2초기값	70	17
+FOG2초기값	60	19
+FOG2초기값	50	21
+FOG2초기값	40	23
+FOG2초기값	30	25
