@@ -1,3 +1,12 @@
+"""ACM(본 장비) 측 SICD UDP 서버: OCE 명령 수신, 상태 30Hz 송신, 비상정지·IBIT·종료준비 처리.
+
+- 수신 포트 24000, 송신 대상 OCE 10.11.20.10:14000 (상단 상수에서 변경).
+- 비상정지: OCE 모드 0x04 수신 → M101=1 쓰기 → M201=1 확인 시 완료.
+- IBIT: 모듈 출력 정지 후 plc_checker로 16개 항목 점검.
+- 종료준비(PowerDown): 모든 출력 OFF 주소(ACM_OFF_M_ADDRESSES)에 1을 쓴다.
+- 에어로졸(수증기): OCE 요청 파장의 측정 레이저·파워미터를 켜고 READY/STATIC 상태를 관리한다.
+"""
+
 import math
 import socket
 import struct
@@ -56,8 +65,8 @@ PLC_ONE_MEANS_OK = True
 
 # 첫 패킷은 즉시 출력하고, 이후 각 방향 30패킷마다 출력한다.
 # 1로 바꾸면 해당 방향의 모든 패킷을 출력한다.
-# Keep the existing detailed log sampling: first packet, then every 30th
-# packet for each RX/TX direction. Only console formatting is offloaded.
+# 기존 상세 로그 샘플링 유지: 각 RX/TX 방향의 첫 패킷과 이후 30번째마다.
+# 콘솔 출력 처리만 별도 스레드로 넘긴다.
 LOG_EVERY_N_RX = 30
 LOG_EVERY_N_TX = 30
 
@@ -97,16 +106,18 @@ ACM_OFF_M_ADDRESSES = (
 # 파워미터는 OFF 명령을 보내기 전에 남아 있는 ON 명령 비트를 해제한다.
 _POWER_METER_ON_CLEAR = {"M1655": "M1645", "M1675": "M1665"}
 
-# UI-created manager shared with OCE optical command handling.
+# UI가 만든 파워미터 관리자. OCE 광학 명령 처리와 공유한다.
 _pm101_manager = None
 
 
 def register_pm101_manager(manager):
+    """UI가 만든 PM101 관리자를 등록한다(광학 ON/OFF 시 미터 측정도 함께 켜고 끄기 위함)."""
     global _pm101_manager
     _pm101_manager = manager
 
 
 def _notify_pm101_from_plc_address(address, enabled):
+    """파워미터 전원 ON/OFF 주소(M1645/M1655/M1665/M1675)를 썼을 때 PM101 측정 상태를 맞춘다."""
     manager = _pm101_manager
     if manager is None:
         return
@@ -148,8 +159,8 @@ IBIT_OFF_M_ADDRESSES = tuple(
     if address not in ("M1535", "M1555", "M1595", "M1615", "M1655", "M1675")
 )
 
-# PLC ladder resets command pulses to 0. Pre-stop only writes STOP/OFF=1.
-# Zero-based IBIT indices; chiller RUN STOP failure fails cooler/summary.
+# PLC 래더가 명령 펄스를 0으로 되돌린다. 사전 정지는 STOP/OFF=1만 쓴다.
+# 값은 0부터 세는 IBIT 항목 번호. 칠러 RUN STOP 실패는 쿨러/종합 항목을 불량 처리.
 IBIT_STOP_FAILURE_ITEMS = {
     "M1015": (5,), "M1035": (5,), "M1755": (6,),
     **{f"M{n}": (4,) for n in range(1055, 1360, 20)},
@@ -162,12 +173,14 @@ IBIT_STOP_FAILURE_ITEMS = {
 
 # PLC 백그라운드 작업: 기존 plc_jobs.py에서 동작 변경 없이 통합.
 class SerialPLCJobs:
+    """작업을 순서대로 실행하는 단일 작업 스레드(직렬 큐). submit은 Future를 돌려준다."""
     def __init__(self, name):
         self.queue = Queue()
         self.closed = False
         self.thread = threading.Thread(target=self._run, name=name, daemon=True)
         self.thread.start()
     def submit(self, function):
+        """함수를 큐에 넣고 Future를 돌려준다. 닫힌 뒤면 취소된 Future."""
         result = Future()
         if self.closed:
             result.cancel()
@@ -175,6 +188,7 @@ class SerialPLCJobs:
             self.queue.put((function, result))
         return result
     def _run(self):
+        """작업 스레드 본체."""
         while True:
             item = self.queue.get()
             if item is None: return
@@ -184,13 +198,16 @@ class SerialPLCJobs:
             except BaseException as exc: result.set_exception(exc)
             else: result.set_result(value)
     def close(self):
+        """새 작업을 막고 스레드를 끝낸다."""
         self.closed = True
         self.queue.put(None)
 
 
 class _GuardedPLC:
+    """QueuedPLCController를 감싸, 비상 관련 ON 명령에 유효성 가드(valid)를 붙여 동기 실행한다."""
     def __init__(self, source, valid): self.source, self.valid = source, valid
     def set_device(self, address, value):
+        """디바이스를 쓰고 완료까지 기다린다."""
         from Plc_control import EMERGENCY_ON_COMMAND_ADDRESSES
         guard = None
         if value == 1 and address.upper() in EMERGENCY_ON_COMMAND_ADDRESSES:
@@ -199,6 +216,10 @@ class _GuardedPLC:
 
 
 class AsyncOpticalOutputs:
+    """AerosolOpticalOutputs를 별도 작업 스레드에서 비동기로 실행하는 래퍼.
+
+    UDP 처리 스레드가 PLC 쓰기를 기다리지 않게 하고, 최신 요청(version)만 실행한다.
+    """
     def __init__(self, source, controller_class):
         self.source = source
         self.lock = threading.RLock()
@@ -213,20 +234,25 @@ class AsyncOpticalOutputs:
         self._active_version = 0
         self.controller = controller_class(_GuardedPLC(source, self._valid))
     def _valid(self):
+        """현재 실행 중인 요청이 아직 최신이고 외부 정지가 없는지(ON 쓰기 직전 가드)."""
         with self.lock:
             busy = getattr(self.source, '_external_stop_pending', None)
             return (not self.closed and self._active_version == self.version
                     and not (busy is not None and busy.is_set()))
     @property
     def states(self):
+        """마지막으로 실제 명령한 출력 상태."""
         with self.lock: return dict(self._states)
     def notification_snapshot(self):
+        """UI 알림용 (출력 상태, 확인된 키, 처리 중 여부)."""
         with self.lock:
             return (tuple(sorted(self._states.items())), self.acknowledged,
                     self.pending_version is not None)
     def applied_for(self, state, wavelength):
+        """해당 상태/파장의 출력이 이미 적용됐는지."""
         with self.lock: return self.acknowledged == self.controller._key(state, wavelength)
     def invalidate(self):
+        """캐시를 무효화해 다음 apply 때 다시 쓰게 한다(비상정지·IBIT 등 후)."""
         with self.lock:
             self.version += 1
             self.desired = None
@@ -235,6 +261,7 @@ class AsyncOpticalOutputs:
             self._states = {}
             self.reset_needed = True
     def apply(self, state, wavelength):
+        """원하는 상태를 등록하고 작업 스레드에 실행을 맡긴다. 이미 적용됐으면 True, 처리 중이면 False."""
         key = self.controller._key(state, wavelength)
         with self.lock:
             if key != self.desired:
@@ -262,6 +289,7 @@ class AsyncOpticalOutputs:
         self.worker.submit(execute)
         return False
     def close(self):
+        """작업 스레드를 닫는다."""
         with self.lock:
             self.closed = True
             self.version += 1
@@ -300,33 +328,34 @@ def merge_ibit_stop_failures(result, failed_addresses):
 # ============================================================
 
 class AerosolRunState:
+    """OCE 에어로졸 공급 상태: IDLE(0) 정지, DYNAMIC(1) 조절 중, READY(2) 목표 도달, STATIC(3) 외부 발사로 정지 유지."""
     IDLE = 0x00
     DYNAMIC = 0x01
     READY = 0x02
     STATIC = 0x03
 
     def __init__(self):
+        """IDLE 상태로 시작한다."""
         self.state = self.IDLE
         self._last_feedback_percent = 0
         self.held_transmittance_percent = None
-        self._active_request = None  # (wavelength, target) received from OCE
+        self._active_request = None  # OCE에서 받은 (파장, 목표투과율)
 
     @staticmethod
     def _to_icd_percent(value):
-        """Match the 1%-resolution UINT8 field sent to OCE."""
+        """OCE로 보내는 1% 단위 UINT8 필드(0~100)에 맞춘다."""
         try:
             return max(0, min(100, int(round(float(value)))))
         except (TypeError, ValueError, OverflowError):
             return 0
 
     def update(self, cmd, latest_ui_percent, *, feedback_ready=False):
-        """Latch READY after successful initial feedback stability.
+        """OCE 명령과 최근 투과율로 에어로졸 상태를 갱신한다.
 
-        Once READY for an OCE request, a later out-of-band sample must not
-        change state to DYNAMIC. Only OCE stop, firing, wavelength or target
-        changes initiate transitions; in READY the feedback PID still runs.
-        External firing pauses PID and disables BOTH measuring lasers,
-        keeping power meters available for BIT.
+        초기 피드백이 안정되면 READY를 고정(latch)한다. 한 번 READY가 되면 나중에
+        범위를 벗어난 측정값이 있어도 DYNAMIC으로 돌아가지 않는다. OCE 정지, 발사,
+        파장 또는 목표 변경만 상태를 바꾸며, READY 중에도 피드백 제어는 계속된다.
+        외부 발사 시에는 제어를 멈추고 두 측정 레이저를 모두 끄되, BIT를 위해 파워미터는 유지한다.
         """
         active = cmd["aerosol_cmd"] == 0x01
         firing = (cmd["high_power_laser_state"] == 0x01 or
@@ -342,8 +371,8 @@ class AerosolRunState:
         request = (cmd.get("wavelength"), cmd.get("transmittance_cmd"))
         request_changed = request != self._active_request
         if request_changed:
-            # A new OCE wavelength/target is a fresh command. An old READY
-            # result must not carry across to a different request.
+            # 새 OCE 파장/목표는 새로운 명령이다. 이전 READY 결과를
+            # 다른 요청으로 넘기면 안 된다.
             self._active_request = request
             self.state = self.DYNAMIC
         if self.state == self.IDLE:
@@ -360,13 +389,13 @@ class AerosolRunState:
             self.state = self.DYNAMIC
         elif feedback_ready:
             self.state = self.READY
-        # Otherwise retain READY for this OCE request; feedback error is not
-        # a command to return to DYNAMIC.
+        # 그 밖에는 이 OCE 요청의 READY를 유지한다. 피드백 오차가
+        # 생겼다고 DYNAMIC으로 되돌리라는 명령은 아니다.
         return self.state
 
 
 def _feedback_ready_for_command(cmd, ui_state):
-    """Reject stale feedback-ready flags after OCE changes target/wavelength."""
+    """OCE가 목표/파장을 바꾼 뒤에는 이전 피드백 준비완료 플래그를 쓰지 않는다."""
     expected_laser = {0x00: "laser1064", 0x01: "laser589"}.get(cmd.get("wavelength"))
     return bool(
         expected_laser is not None
@@ -377,15 +406,10 @@ def _feedback_ready_for_command(cmd, ui_state):
 
 
 class AerosolOpticalOutputs:
-    """SICD DYNAMIC auto-powers its selected measuring laser and meter.
+    """SICD DYNAMIC이면 선택 파장의 측정 레이저와 파워미터를 자동으로 켠다.
 
-    Normal manual UI ON/OFF remains independent of either PID button. SICD
-    DYNAMIC/READY will switch ON its requested wavelength without switching
-    OFF the other manually powered wavelength. External firing (STATIC) or
-    remote STOP (IDLE) switch OFF the measuring LASERS only, leaving both
-    power meters running for BIT/CBIT monitoring. Explicit UI OFF, emergency,
-    and PowerDown still control the meter supply. States record successful
-    PLC commands, not readback.
+    일반 수동 UI ON/OFF는 PID 버튼과 무관하게 독립적이다. SICD DYNAMIC/READY는
+    요청 파장을 켜되, 수동으로 켜 둔 다른 파장은 끄지 않는다.
     """
 
     DEVICES = {
@@ -396,37 +420,42 @@ class AerosolOpticalOutputs:
     }
 
     def __init__(self, plc):
+        """PLC 객체를 받아 초기화한다."""
         self.plc = plc
         self.states = {}
         self._applied_key = None
 
     def invalidate(self):
-        # Emergency/IBIT/PowerDown own their stop commands and must not be
-        # followed by a cached optical ON decision.
+        """적용 캐시를 지운다."""
+        # 비상정지/IBIT/종료준비는 자체 정지 명령을 쓰므로, 그 뒤에 저장된
+        # 광학 ON 판단이 이어서 실행되면 안 된다.
         self._applied_key = None
         self.states = {}
 
     @staticmethod
     def _key(state, wavelength):
-        # READY is a no-write continuation of DYNAMIC. A new DYNAMIC after
-        # external firing has a different key and automatically restarts optics.
+        """상태/파장의 적용 키. DYNAMIC과 READY는 같은 키(측정 중)로 본다."""
+        # READY는 쓰기 없이 DYNAMIC을 이어가는 상태다. 외부 발사 후 새 DYNAMIC은
+        # 키가 달라서 광학 출력을 자동으로 다시 켠다.
         measuring = state in (AerosolRunState.DYNAMIC, AerosolRunState.READY)
-        # Distinguish IDLE and STATIC: manual UI might have enabled optics
-        # while idle, so entering external firing must issue new OFF commands.
+        # IDLE과 STATIC 구분: 대기 중 수동 UI로 광학 출력을 켰을 수 있으므로
+        # 외부 발사 진입 시 OFF 명령을 새로 보내야 한다.
         return ("measuring", wavelength) if measuring else (state, None)
 
     def applied_for(self, state, wavelength):
+        """해당 상태/파장이 이미 적용됐는지."""
         return self._applied_key == self._key(state, wavelength)
 
     def _write(self, name, enabled):
+        """장치 하나의 ON/OFF 펄스를 쓴다(반대 비트 0 → 해당 비트 1)."""
         on, off = self.DEVICES[name]
         self.states.pop(name, None)
-        # Clear the opposing command before either ON or OFF.
+        # ON이든 OFF든 쓰기 전에 반대쪽 명령 비트를 먼저 0으로 지운다.
         try:
             self.plc.set_device(off if enabled else on, 0)
         except Exception:
             if not enabled:
-                # Still attempt the OFF pulse when clearing ON failed.
+                # ON 해제에 실패해도 OFF 펄스는 시도한다.
                 self.plc.set_device(off, 1)
             raise
         self.plc.set_device(on if enabled else off, 1)
@@ -435,7 +464,8 @@ class AerosolOpticalOutputs:
         self.states[name] = enabled
 
     def _off_lasers(self):
-        # Do not remove PM101 supply on STATIC/IDLE: CBIT needs live meters.
+        """두 측정 레이저를 끈다. 모두 성공하면 True."""
+        # STATIC/IDLE에서 PM101 전원은 끄지 않는다. CBIT에 살아 있는 미터가 필요하다.
         success = True
         for name in ("laser589", "laser1064"):
             try:
@@ -446,31 +476,32 @@ class AerosolOpticalOutputs:
         return success
 
     def apply(self, state, wavelength):
+        """에어로졸 상태에 맞게 광학 출력을 적용한다. 성공하면 True."""
         if self.applied_for(state, wavelength):
             return True
         self._applied_key = None
-        self.states = {}  # report only outputs actually commanded in this step
+        self.states = {}  # 이번 단계에서 실제로 명령한 출력만 보고한다
         if state in (AerosolRunState.DYNAMIC, AerosolRunState.READY):
             suffix = {0x00: "1064", 0x01: "589"}.get(wavelength)
             if suffix is None:
                 return False
             try:
-                # Power meter first, then measuring laser. Do not interfere
-                # with the other wavelength's manual UI power state.
+                # 파워미터 먼저, 그다음 측정 레이저. 다른 파장의 수동 UI
+                # 전원 상태에는 관여하지 않는다.
                 self._write("powermeter" + suffix, True)
                 self._write("laser" + suffix, True)
             except Exception as exc:
                 print("Aerosol optical ON failed:", exc)
-                # Stop only the requested laser on failure. Meter power stays
-                # ON for the continuous BIT health check, even on PID failure.
+                # 실패 시 요청한 레이저만 끈다. 연속 BIT 점검을 위해
+                # 미터 전원은 PID 실패 시에도 켜 둔다.
                 try:
                     self._write("laser" + suffix, False)
                 except Exception as off_exc:
                     print("Aerosol laser rollback OFF failed:", off_exc)
                 return False
         elif state in (AerosolRunState.STATIC, AerosolRunState.IDLE):
-            # External firing or remote STOP: measuring LASERS OFF only.
-            # Failed laser OFF commands are retried on the next OCE packet.
+            # 외부 발사 또는 원격 STOP: 측정 레이저만 OFF.
+            # 실패한 레이저 OFF 명령은 다음 OCE 패킷 때 재시도한다.
             if not self._off_lasers():
                 return False
         else:
@@ -489,7 +520,9 @@ EMERGENCY_POLL_SECONDS = 0.1
 
 
 class EmergencyStopState:
+    """OCE 비상정지(모드 0x04) 처리: M101=1을 쓰고 M201=1(완료)을 확인할 때까지 ON 명령을 차단한다."""
     def __init__(self, source_plc, stop_event):
+        """원본 PLC와 정지 이벤트를 받아 초기화한다."""
         self._source = source_plc
         self._stop = stop_event
         self._lock = threading.Lock()
@@ -504,6 +537,7 @@ class EmergencyStopState:
         self.last_error = ""
 
     def handle_command(self, cmd):
+        """OCE 명령의 시스템 모드로 비상정지 요청/해제를 반영한다."""
         requested = cmd["system_mode"] == 0x04
         with self._lock:
             if requested and not self._requested and (not self._active or self._done):
@@ -520,41 +554,45 @@ class EmergencyStopState:
             self._sync_inhibit_locked()
 
     def _sync_inhibit_locked(self):
+        """PLC의 비상정지 ON 금지 Event를 현재 상태에 맞춘다(_lock 보유 중 호출)."""
         inhibit = getattr(self._source, "_emergency_command_inhibit", None)
         if inhibit is not None:
             blocked = self._requested or (self._active and not self._done)
             inhibit.set() if blocked else inhibit.clear()
 
     def blocks_commands(self):
+        """ON/START 명령을 막아야 하는지."""
         with self._lock:
             return self._requested or (self._active and not self._done)
 
     def status_for_tx(self):
+        """OCE 송신용 비상정지 상태(수행 중이면 0x01)."""
         with self._lock:
             return 0x01 if self._active and not self._done else 0x00
 
     def notification_snapshot(self):
-        """A successful M101 write is a persistent UI event, not a mode flag."""
+        """M101 쓰기 성공은 모드 플래그가 아니라 UI에 계속 남는 이벤트다. (요청/진행, 팝업 세대, 미완료) 반환."""
         with self._lock:
             return (self._requested or (self._active and not self._done),
                     self._popup_generation, self._active and not self._done)
 
     def output_off_confirmed(self):
-        """Only M201=1 can authorize showing emergency-stopped outputs as OFF."""
+        """M201=1이 확인된 경우에만 비상정지된 출력을 OFF로 표시할 수 있다."""
         with self._lock:
             return bool(self._done and self._generation > 0
                         and self._popup_generation == self._generation)
 
     def release(self, generation):
-        # Serialize a local release against a newly arriving emergency request.
-        # The OCE mode interlock remains in effect until mode 0x04 is exited.
+        """비상정지 완료 후 로컬에서 M101을 0으로 해제한다."""
+        # 로컬 해제와 새로 들어오는 비상정지 요청을 직렬화한다.
+        # OCE 모드 인터록은 모드 0x04를 벗어날 때까지 유지된다.
         with self._lock:
             if generation != self._generation or not self._done:
                 raise RuntimeError("비상정지 완료 확인 후 해제할 수 있습니다.")
             self._source.set_device(EMERGENCY_COMMAND_ADDRESS, 0)
 
     def on_status_sent(self, sent_status):
-        """Called only after sendto succeeds: M101 cannot precede first 0x01 TX."""
+        """sendto 성공 뒤에만 호출: 0x01을 처음 송신하기 전에 M101을 쓰지 않게 한다."""
         with self._lock:
             if (sent_status != 0x01 or not self._active or self._started
                     or self._done or self._stop.is_set()):
@@ -567,12 +605,14 @@ class EmergencyStopState:
         worker.start()
 
     def _is_active(self, generation):
+        """해당 세대의 비상정지가 아직 진행 중인지."""
         with self._lock:
             return (not self._stop.is_set() and self._active
                     and self._generation == generation and not self._done)
 
     def _run(self, generation):
-        # A dedicated COM connection must be created/closed in this same worker.
+        """비상정지 작업 스레드: 전용 PLC 연결로 M101=1을 쓰고 M201=1이 될 때까지 0.1초마다 확인한다."""
+        # 전용 COM 연결은 이 작업 스레드에서 만들고 닫아야 한다.
         plc = None
         com_initialized = False
         command_written = False
@@ -581,7 +621,7 @@ class EmergencyStopState:
                 with self._lock:
                     self.last_error = "PLC 미연결 시험 모드: 실제 M201 완료 상태를 확인할 수 없습니다."
                 print("[EMG]", self.last_error)
-                return  # Test values must not acknowledge physical stop.
+                return  # 시험값으로 실제 정지를 확인한 것으로 처리하면 안 된다.
             pythoncom.CoInitialize()
             com_initialized = True
             plc = PLCController(self._source.logical_station_number, test_mode=False)
@@ -647,12 +687,15 @@ class _CombinedCancelEvent:
     """여러 취소 Event 중 하나라도 설정되면 취소로 동작한다."""
 
     def __init__(self, *events: threading.Event) -> None:
+        """감시할 Event들을 받는다."""
         self._events = events
 
     def is_set(self) -> bool:
+        """하나라도 설정됐는지."""
         return any(event.is_set() for event in self._events)
 
     def wait(self, timeout: float | None = None) -> bool:
+        """timeout까지 기다리며 50ms마다 모든 Event를 확인한다."""
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         while not self.is_set():
             if deadline is None:
@@ -698,7 +741,7 @@ class IbitState:
             verified.append(value)
         for index in cls._RESERVED_INDICES:
             verified[index] = 0
-        # Summary fields must never PASS if their subcomponents have a FAIL.
+        # 하위 항목에 불량이 있으면 종합 항목은 절대 PASS가 아니다.
         if any(verified[4:8]):
             verified[0] = 1
         if any(verified[8:13]):
@@ -710,6 +753,7 @@ class IbitState:
     COMPLETE = 0x02
 
     def __init__(self) -> None:
+        """초기 상태(미실행, 결과 모두 0)로 시작한다."""
         self.progress = self.NOT_RUN
         self.result = [0] * 16
         self._command_active = False
@@ -721,6 +765,7 @@ class IbitState:
         self._running_tests: set[int] = set()
 
     def handle_command(self, cmd: dict, plc_checker: PlcChecker) -> None:
+        """OCE 명령으로 IBIT 시작(자체점검 모드에서 ibit_cmd 0→1)과 취소(자체점검 모드 이탈)를 처리한다."""
         in_self_test = cmd["system_mode"] == SYSTEM_MODE_SELF_TEST
         request_level = in_self_test and cmd["ibit_cmd"] == 0x01
 
@@ -745,12 +790,12 @@ class IbitState:
                 print("[IBIT] 검사 진행 중: 직전 확정 결과 유지 (진행상태=0x01):",
                       self.result, flush=True)
                 self._running_tests.add(generation)
-                # Hold the previous confirmed CBIT result for the entire
-                # IBIT AND until fresh fast/slow status reads follow it.
+                # IBIT 전체 구간 동안, 그리고 IBIT 후 새로운 빠른/느린 상태 읽기가
+                # 끝날 때까지 직전에 확정된 CBIT 결과를 유지한다.
                 resume_pending = getattr(plc_checker.plc, "_cbit_resume_pending", None)
                 if resume_pending is not None:
-                    # A second IBIT can start before the first post-IBIT
-                    # snapshot finishes; distinguish each diagnostic cycle.
+                    # 첫 IBIT 후 스냅샷이 끝나기 전에 두 번째 IBIT가 시작될 수 있으므로
+                    # 진단 주기마다 구분한다.
                     plc_checker.plc._cbit_resume_generation = (
                         getattr(plc_checker.plc, "_cbit_resume_generation", 0) + 1
                     )
@@ -797,6 +842,7 @@ class IbitState:
         run_cancel: threading.Event,
         ui_stopped: threading.Event | None = None,
     ) -> None:
+        """IBIT 작업 스레드: 전용 PLC 연결로 모듈 사전 정지 후 점검하고 결과를 확정한다."""
         worker_plc = None
         com_initialized = False
         try:
@@ -881,11 +927,13 @@ class PowerDownState:
     COMPLETE = 0x02
 
     def __init__(self) -> None:
+        """기본 상태로 시작한다."""
         self.status = self.DEFAULT
         self._command_active = False
         self._running_sent = False
 
     def handle_command(self, cmd: dict) -> bool:
+        """종료준비 명령을 반영한다. OFF 작업을 실행해야 하면 True."""
         requested = (
             cmd["system_mode"] == SYSTEM_MODE_SHUTDOWN_READY
             and cmd["powerdown_cmd"] == 0x01
@@ -917,6 +965,7 @@ class PowerDownState:
         self.status = self.COMPLETE
 
     def status_for_tx(self) -> int:
+        """OCE 송신용 종료준비 상태. 첫 송신은 반드시 수행중(0x01)."""
         if not self._command_active:
             return self.DEFAULT
 
@@ -927,6 +976,7 @@ class PowerDownState:
         return self.status
 
     def on_status_sent(self, sent_status: int) -> None:
+        """수행중(0x01)을 한 번 송신했음을 기록한다."""
         if self._command_active and sent_status == self.RUNNING:
             self._running_sent = True
 
@@ -956,10 +1006,12 @@ class TurbulenceReadyState:
     """한 START/구간에서 한 번 온도에 도달하면 완료를 유지한다."""
 
     def __init__(self):
+        """초기화."""
         self._key = None
         self._ready = False
 
     def observe_command(self, cmd):
+        """OCE 난류 명령(파장, r0)을 관찰하고, 바뀌면 준비완료를 해제한다."""
         key = ((cmd["wavelength"], cmd["r0_cmd"])
                if cmd["turbulence_cmd"] == 0x01
                and cmd["wavelength"] in (0x00, 0x01)
@@ -969,6 +1021,7 @@ class TurbulenceReadyState:
         self._key = key
 
     def ready_for_tx(self, cmd, ui_state, communication_ok):
+        """OCE 송신용 난류 준비완료 값(0/1). UI 구간이 명령과 맞고 온도 도달이 확인되면 1을 유지한다."""
         self.observe_command(cmd)
         if self._key is None or communication_ok is False:
             return 0
@@ -985,11 +1038,13 @@ class TurbulenceCountdownState:
     """준비 예상시간 300초. 미완료이면 만료 후에도 1초를 유지한다."""
 
     def __init__(self, clock=None):
+        """초기화. clock은 시험용으로 바꿀 수 있다."""
         self._clock = clock if clock is not None else time.monotonic
         self._key = None
         self._started_at = None
 
     def observe_command(self, cmd):
+        """OCE 난류 명령을 관찰하고, 바뀌면 카운트다운을 다시 시작한다."""
         key = ((cmd["wavelength"], cmd["r0_cmd"])
                if cmd["turbulence_cmd"] == 0x01
                and cmd["wavelength"] in (0x00, 0x01)
@@ -999,6 +1054,7 @@ class TurbulenceCountdownState:
         self._key = key
 
     def seconds_for_tx(self, cmd, turbulence_state):
+        """OCE 송신용 남은 준비시간(초). 준비 중이 아니면 0, 300초가 지나도 미완료면 1."""
         self.observe_command(cmd)
         if turbulence_state != 0x01 or self._started_at is None:
             return 0
@@ -1007,6 +1063,7 @@ class TurbulenceCountdownState:
 
 
 def print_packet_header(data: bytes) -> None:
+    """ICD 헤더와 체크섬을 콘솔에 출력한다."""
     sequence, message_id, data_length = struct.unpack_from(HEADER_FMT, data)
     checksum, = struct.unpack_from(ENDIAN + "I", data, HEADER_SIZE + data_length)
     print("  sequence_number           =", sequence)
@@ -1016,6 +1073,7 @@ def print_packet_header(data: bytes) -> None:
 
 
 def print_rx_log(cmd: dict, rx_data: bytes, sender_addr) -> None:
+    """수신 패킷 상세 로그를 출력한다."""
     print("RX OCE->ACM")
     print("  sender                 =", sender_addr)
     print("  rx_size                =", len(rx_data))
@@ -1045,6 +1103,7 @@ def print_tx_log(
     system_count_return: int,
     acm_fields: dict,
 ) -> None:
+    """송신 패킷 상세 로그를 출력한다."""
     # reserved 고정값을 반영한 실제 송신 본문을 로그에 사용한다.
     values = struct.unpack_from(ACM_TO_OCE_FMT, tx_data, HEADER_SIZE)
     print("TX ACM->OCE (UDP sent)")
@@ -1077,15 +1136,16 @@ def print_tx_log(
 
 
 class _ACMSocketUnavailable(OSError):
-    """The UDP socket is between attempts; its owner already logged the fault."""
+    """UDP 소켓이 재시도 대기 중. 오류는 소유자가 이미 기록했다."""
 
 
 class _ACMDatagramSocket:
-    """Reopen only the UDP socket, preserving the server's control state."""
+    """서버 제어 상태는 유지한 채 UDP 소켓만 다시 연다(오류 시 1초 후 재시도)."""
     RETRY_SECONDS = 1.0
     IDLE_SECONDS = 0.005
 
     def __init__(self, stop_event, *, clock=None, socket_factory=None):
+        """초기화."""
         self.stop_event = stop_event
         self.clock = clock or time.monotonic
         self.socket_factory = socket_factory or socket.socket
@@ -1096,6 +1156,7 @@ class _ACMDatagramSocket:
         self.last_error = ""
 
     def _discard(self):
+        """현재 소켓을 닫고 버린다."""
         current, self.current = self.current, None
         if current is not None:
             try:
@@ -1104,6 +1165,7 @@ class _ACMDatagramSocket:
                 pass
 
     def _failed(self, error):
+        """소켓 오류 처리: 닫고 1초 뒤 재시도 예약, 같은 오류는 한 번만 출력."""
         self._discard()
         self.next_retry_at = self.clock() + self.RETRY_SECONDS
         text = str(error)
@@ -1112,11 +1174,13 @@ class _ACMDatagramSocket:
             self.last_error = text
 
     def _succeeded(self):
+        """오류 후 복구되면 한 번 알린다."""
         if self.last_error:
             print("[OCE UDP] 송수신 복구")
             self.last_error = ""
 
     def open(self):
+        """소켓이 없으면 만들고 바인드한다. 재시도 대기 중이면 False."""
         if self.closed or self.stop_event.is_set():
             return False
         if self.current is not None:
@@ -1133,6 +1197,7 @@ class _ACMDatagramSocket:
         return True
 
     def settimeout(self, value):
+        """수신 대기 시간을 바꾼다."""
         self.timeout = value
         if self.current is not None:
             try:
@@ -1141,8 +1206,9 @@ class _ACMDatagramSocket:
                 self._failed(error)
 
     def recvfrom(self, size):
+        """수신한다. 소켓을 쓸 수 없으면 socket.timeout을 낸다."""
         if not self.open():
-            # No busy loop during backoff; stop remains responsive.
+            # 재시도 대기 중에도 바쁜 루프를 돌지 않고, 정지 요청에는 바로 반응한다.
             self.stop_event.wait(self.IDLE_SECONDS)
             raise socket.timeout()
         try:
@@ -1156,6 +1222,7 @@ class _ACMDatagramSocket:
         return result
 
     def sendto(self, data, target):
+        """송신한다. 소켓을 쓸 수 없으면 _ACMSocketUnavailable."""
         if not self.open():
             raise _ACMSocketUnavailable("OCE UDP 소켓 재연결 대기 중")
         try:
@@ -1167,18 +1234,21 @@ class _ACMDatagramSocket:
         return result
 
     def close(self):
+        """소켓을 영구히 닫는다."""
         self.closed = True
         self._discard()
 
 
 class _RejectedPacketLog:
-    """Bound rejected-packet logging even when incoming traffic is noisy."""
+    """잡음성 수신이 많아도 폐기 패킷 로그는 1초에 한 번만 출력한다."""
     def __init__(self, *, clock=None):
+        """초기화."""
         self.clock = clock or time.perf_counter
         self.last_log_at = None
         self.pending_count = 0
 
     def __call__(self, reason):
+        """폐기 사유를 기록한다."""
         self.pending_count += 1
         now = self.clock()
         if self.last_log_at is None or now - self.last_log_at >= 1.0:
@@ -1188,7 +1258,7 @@ class _RejectedPacketLog:
 
 
 def _accepted_oce_command(data, sender, last_system_count, rejected):
-    """Return only valid, current commands; rejection never skips the TX path."""
+    """유효하고 최신인 명령만 돌려준다. 폐기하더라도 송신 경로는 건너뛰지 않는다."""
     if len(data) != OCE_TO_ACM_SIZE:
         rejected(f"invalid size {len(data)} bytes from {sender}")
         return None
@@ -1271,6 +1341,7 @@ def run_acm_server(
     rejected_packet_log = _RejectedPacketLog()
 
     def notify_ui(cmd, ibit_requested):
+        """OCE 명령에 비상정지·IBIT·종료준비·에어로졸 상태를 덧붙여 UI 명령 처리기에 넘긴다."""
         nonlocal last_ui_emergency_snapshot, last_ui_optical_snapshot
         if oce_command_handler is None:
             return
@@ -1280,8 +1351,8 @@ def run_acm_server(
             ui_cmd["emergency_stop_active"] = snapshot[0]
             ui_cmd["emergency_popup_generation"] = snapshot[1]
             ui_cmd["emergency_stop_pending"] = snapshot[2]
-            # A successful M101 write is NOT proof that the physical outputs
-            # stopped. Synchronize all output ON/OFF buttons only after M201=1.
+            # M101 쓰기 성공이 실제 출력 정지의 증거는 아니다.
+            # M201=1 확인 뒤에만 모든 출력 ON/OFF 버튼을 동기화한다.
             ui_cmd["emergency_outputs_confirmed_off"] = emergency_stop_state.output_off_confirmed()
             ui_cmd["powerdown_active"] = powerdown_latched
             ui_cmd["powerdown_generation"] = powerdown_ui_generation
@@ -1389,9 +1460,9 @@ def run_acm_server(
                     turbulence_ready_state.observe_command(module_cmd)
                     turbulence_countdown.observe_command(module_cmd)
 
-                    # SICD DYNAMIC switches ON its selected optical channel,
-                    # READY leaves it ON. STATIC (external firing) and IDLE (STOP)
-                    # switch OFF both. Apply RX transitions even if UI coalesces.
+                    # SICD DYNAMIC은 선택된 광학 채널을 켜고, READY는 켜진 상태를 유지한다.
+                    # STATIC(외부 발사)과 IDLE(STOP)은 둘 다 끈다.
+                    # UI가 상태를 합치더라도 수신 시 상태 전환은 적용한다.
                     feedback_ui = ui_state_provider()
                     aerosol_state.update(
                         module_cmd, feedback_ui["transmittance_percent"],
@@ -1422,8 +1493,8 @@ def run_acm_server(
                     )
 
                     rx_count += 1
-                    # Keep the original 1st/30th/60th... detailed output,
-                    # without blocking the UDP processing thread on CMD I/O.
+                    # 기존 1/30/60번째… 상세 출력을 유지하되,
+                    # CMD 출력 때문에 UDP 처리 스레드가 막히지 않게 한다.
                     if rx_count == 1 or rx_count % max(1, LOG_EVERY_N_RX) == 0:
                         packet_logger.rx(cmd, rx_data, sender_addr)
 
@@ -1472,8 +1543,8 @@ def run_acm_server(
                         or any(event is not None and event.is_set()
                                for event in (pbit_running, ibit_running, resume_pending))
                     )
-                    # Do not even evaluate the CBIT sensor provider while
-                    # PBIT/IBIT is running or post-IBIT recovery is pending.
+                    # PBIT/IBIT 실행 중이거나 IBIT 후 복구 대기 중에는
+                    # CBIT 센서 제공 함수를 아예 호출하지 않는다.
                     cbit_sensors = (cbit_sensor_provider()
                                     if not cbit_paused and cbit_sensor_provider is not None
                                     else None)
@@ -1483,7 +1554,7 @@ def run_acm_server(
                         cbit_suspended=cbit_paused,
                     )
                     ui_state = ui_state_provider()
-                    # READY is grounded in two complete, in-tolerance PM101 PID windows.
+                    # READY는 목표 범위 안의 완전한 PM101 PID 구간 2개를 근거로 한다.
                     emergency_active = emergency_stop_state.blocks_commands()
                     module_cmd = (dict(latest_cmd, turbulence_cmd=0, aerosol_cmd=0,
                                        high_power_laser_state=0, sodium_laser_state=0)
@@ -1513,7 +1584,7 @@ def run_acm_server(
                     if (aerosol_state.state == AerosolRunState.READY
                             and not aerosol_outputs.applied_for(
                                 aerosol_state.state, latest_cmd["wavelength"])):
-                        # Do not report READY until the safety transition is applied.
+                        # 안전 상태 전환이 적용될 때까지 READY를 보고하지 않는다.
                         plc_raw["ui_aerosol_supply_state"] = AerosolRunState.DYNAMIC
 
                     # PLC 상태를 SICD 필드로 변환
