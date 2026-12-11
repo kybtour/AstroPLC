@@ -1,8 +1,8 @@
-"""In-memory vapor graph history, written to CSV only by the Save button.
+"""수증기 그래프용 측정 이력(메모리 보관). CSV 파일은 [저장] 버튼을 눌렀을 때만 만든다.
 
-Measurements and complete past scroll history remain in RAM for the current
-session. This module never opens or creates files. The UI's explicit Save button
-exports a stable snapshot of every measurement.
+측정값과 지난 스크롤 이력 전체를 이번 실행 동안 RAM에 보관한다.
+이 모듈은 파일을 직접 열거나 만들지 않는다. 화면의 [저장] 버튼이
+모든 측정값의 고정 스냅샷을 내보낸다.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import math
 
 @dataclass(frozen=True)
 class VaporSample:
+    """측정 1회분: 경과시간(초), 589/1064nm 파워(mW)와 투과율(%), 당시 기준 파워."""
     elapsed: float
     raw589: float
     percent589: float
@@ -24,23 +25,26 @@ class VaporSample:
 
 
 class VaporHistory:
-    """Preserve all measured samples until Clear or program shutdown.
+    """[지우기] 또는 프로그램 종료 전까지 모든 측정값을 보관한다.
 
-    Full-history retention is necessary because the user requires no automatic
-    disk writes AND the ability to scroll back to any earlier reading.
+    자동 디스크 저장 없이도 예전 측정값까지 스크롤해 볼 수 있어야 하므로 전체 이력을 유지한다.
     """
 
     def __init__(self) -> None:
         self.samples: list[VaporSample] = []
         self.times: list[float] = []
         self._last_elapsed = 0.0
-        # Immutable 2048-sample chunks allow O(chunks) snapshot on the UI
-        # instead of copying every sample when the user clicks CSV Save.
+        # 변경되지 않는 2048개 단위 묶음으로 보관해, CSV 저장 시 전체 샘플을
+        # 복사하지 않고 묶음 수만큼만 처리하면 되도록 한다.
         self._sealed_export_chunks: list[tuple[VaporSample, ...]] = []
         self._active_export_chunk: list[VaporSample] = []
 
     def append(self, elapsed, raw589, percent589, raw1064, percent1064,
                *, reference589=None, reference1064=None) -> None:
+        """측정값 1건을 추가한다. 값이 유한수가 아니거나 기준값이 음수면 ValueError.
+
+        경과시간은 이전 값보다 줄어들지 않도록 보정한다.
+        """
         values = [float(v) for v in (elapsed, raw589, percent589, raw1064, percent1064)]
         if not all(math.isfinite(value) for value in values):
             raise ValueError('Measurement values must be finite')
@@ -64,6 +68,7 @@ class VaporHistory:
         self._last_elapsed = sample.elapsed
 
     def clear(self) -> None:
+        """모든 측정 이력을 지운다."""
         self.samples.clear()
         self.times.clear()
         self._sealed_export_chunks.clear()
@@ -71,21 +76,27 @@ class VaporHistory:
         self._last_elapsed = 0.0
 
     def window(self, duration: float, start: float | None = None) -> tuple[float, float, float]:
+        """그래프에 보여줄 시간 창 (시작, 끝, 전체 길이)을 계산한다. start가 없으면 최신 구간을 보여준다."""
         duration = max(0.001, duration)
         extent = max(duration, self._last_elapsed)
         start = max(0.0, extent - duration) if start is None else min(max(0.0, start), extent - duration)
         return start, start + duration, extent
 
     def export_samples(self):
-        """Stable snapshot after Save, even if subsequent recording/Clear occurs.
+        """[저장] 시점의 고정 스냅샷. 저장 뒤 기록이 이어지거나 지워져도 바뀌지 않는다.
 
-        Only the small unfinished chunk is copied on the UI thread.
-        The background CSV writer streams all completed chunks in order.
+        아직 덜 찬 마지막 묶음만 UI 스레드에서 복사하고,
+        완성된 묶음들은 백그라운드 CSV 저장기가 순서대로 읽는다.
         """
         chunks = (*self._sealed_export_chunks, tuple(self._active_export_chunk))
         return chain.from_iterable(chunks)
 
     def points(self, laser: str, start: float, end: float, limit: int = 2000):
+        """지정 레이저의 투과율을 [start, end] 구간 점 목록으로 돌려준다.
+
+        구간 경계는 선형 보간으로 채우고, 점이 limit보다 많으면 구간별 최소/최대값을 남겨
+        순간적인 튐(스파이크)이 사라지지 않게 줄인다.
+        """
         field = {'laser589': 'percent589', 'laser1064': 'percent1064'}[laser]
         left, right = bisect_left(self.times, start), bisect_right(self.times, end)
         first = max(0, left - 1)
@@ -93,7 +104,7 @@ class VaporHistory:
         selected = self.samples[first:last]
         if not selected:
             return []
-        # Keep the original boundary/interpolation and spike-preserving reduction.
+        # 원래의 경계 보간과 스파이크 보존 축소 방식을 그대로 유지한다.
         ordered = []
         for sample in selected:
             if ordered and sample is ordered[-1]:

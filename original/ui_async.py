@@ -6,11 +6,13 @@
 # - _kind: 185~222행
 # 기타: 이력에 열거되지 않은 연계 수정 사항도 있습니다.
 # -------------------------------------------------------------
-"""Nonblocking execution of the existing UI control functions.
+"""기존 UI 제어 함수를 화면이 멈추지 않게(비차단) 실행하는 모듈.
 
-The control source is compiled into coroutines by replacing only PLC waits and
-calls to their callers with await. Branches, command order and error handling
-remain in the original functions; Tk work continues on the owning UI thread.
+메인 컨트롤러 소스를 읽어, PLC 대기 호출과 그 호출자들만 await로 바꾼 코루틴으로
+다시 컴파일한다. 분기, 명령 순서, 오류 처리는 원래 함수 그대로이며,
+Tk 작업은 계속 UI 스레드에서 실행된다.
+
+주의: 메인 파일의 EquipmentUI 메서드 이름·구조를 바꾸면 이 변환 결과도 바뀐다.
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ EXCLUDED = frozenset(('__init__', 'process_acm_command_queue', 'read_status_from
 
 
 class _Calls(ast.NodeVisitor):
+    """메서드 본문에서 호출하는 self 메서드 목록과, PLC 입출력(self.plc_controller.*) 호출 여부를 수집한다."""
     def __init__(self):
         self.methods = set()
         self.io = False
@@ -40,6 +43,7 @@ class _Calls(ast.NodeVisitor):
     def visit_FunctionDef(self, node): pass
     def visit_AsyncFunctionDef(self, node): pass
     def visit_Call(self, node):
+        """self.메서드() 호출과 PLC 입출력 호출을 기록한다."""
         f = node.func
         if isinstance(f, ast.Attribute):
             if isinstance(f.value, ast.Name) and f.value.id == 'self':
@@ -52,18 +56,20 @@ class _Calls(ast.NodeVisitor):
 
 
 class _AwaitCalls(ast.NodeTransformer):
+    """PLC 입출력 호출과 PLC를 쓰는 self 메서드 호출을 await 형태로 바꾸는 AST 변환기."""
     def __init__(self, names): self.names = names
     def visit_Lambda(self, node): return node
     def visit_FunctionDef(self, node): return node
     def visit_AsyncFunctionDef(self, node): return node
     def visit_Call(self, node):
+        """호출 노드를 await self._async_actions.plc(...) 또는 invoke(...)로 바꾼다. messagebox.showerror는 취소 시 생략되는 버전으로 바꾼다."""
         node = self.generic_visit(node)
         f = node.func
         if not isinstance(f, ast.Attribute): return node
         if (isinstance(f.value, ast.Name) and f.value.id == 'messagebox'
                 and f.attr == 'showerror'):
-            # A user-requested STOP can cancel a pending ON. Its existing
-            # rollback must run without a modal error holding up that STOP.
+            # 사용자가 누른 STOP이 대기 중인 ON을 취소할 수 있다. 그때 기존 롤백 처리가
+            # 모달 오류창 때문에 STOP을 붙잡지 않고 실행되도록 한다.
             return ast.copy_location(ast.Call(func=ast.Attribute(
                 value=ast.Attribute(value=ast.Name(id='self', ctx=ast.Load()),
                     attr='_async_actions', ctx=ast.Load()),
@@ -83,6 +89,10 @@ class _AwaitCalls(ast.NodeTransformer):
 
 
 def compile_actions(source, namespace, class_name='EquipmentUI'):
+    """EquipmentUI 소스에서 PLC를 직접·간접으로 쓰는 메서드를 찾아 async 버전으로 컴파일해 돌려준다.
+
+    EXCLUDED에 있는 메서드(초기화, 상태 읽기 스레드, 종료 처리 등)는 변환하지 않는다.
+    """
     tree = ast.parse(source)
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
     methods = {n.name:n for n in cls.body if isinstance(n, ast.FunctionDef)}
@@ -115,13 +125,16 @@ def compile_actions(source, namespace, class_name='EquipmentUI'):
 
 
 class _AwaitPLC:
+    """PLC 작업 Future를 코루틴에서 기다릴 수 있게 감싸는 객체."""
     def __init__(self, future): self.future = future
     def __await__(self):
+        """Future를 _pump에 넘기고, 완료되면 결과를 돌려받는다."""
         result = yield self.future
         return result
 
 
 class _Job:
+    """대기열에 들어간 UI 제어 작업 1건."""
     def __init__(self, name, args, kwargs, can_start, urgent, key):
         self.name, self.args, self.kwargs = name, args, kwargs
         self.can_start, self.urgent, self.key = can_start, urgent, key
@@ -133,7 +146,13 @@ class _Job:
 
 
 class UIActions:
+    """UI 제어 작업 대기열과 실행기.
+
+    변환된 메서드를 감싸서, UI 스레드에서 호출되면 대기열에 넣고 Tk after 타이머로
+    한 단계씩 실행한다. 정지(STOP) 계열은 긴급 작업으로 맨 앞에 넣고 대기 중인 시작 작업을 취소한다.
+    """
     def __init__(self, ui, compiled, on_error=None):
+        """변환된 메서드들을 UI 객체의 원래 메서드 자리에 감싼 함수로 바꿔 끼운다."""
         self.ui, self.compiled = ui, compiled
         self.originals = {name:getattr(ui, name) for name in compiled}
         self.ui_thread = threading.get_ident()
@@ -157,11 +176,11 @@ class UIActions:
 
     @classmethod
     def _load_controller_source(cls, source_path):
-        """Load the latest EquipmentUI source for the unchanged async transformer.
+        """async 변환에 쓸 최신 EquipmentUI 소스를 읽는다.
 
-        In a PyInstaller onefile build, the source must be added as data with
-        --add-data "Turbulence_controller.py;.". PyInstaller extracts it under
-        sys._MEIPASS at runtime; no generated ui_async_embedded module is needed.
+        PyInstaller 단일 EXE 빌드에서는 소스를 데이터로 포함해야 한다:
+        --add-data "Turbulence_controller.py;." 실행 시 sys._MEIPASS 아래에 풀린다.
+        주의: EXE에서는 파일 이름이 'Turbulence_controller.py'로 고정되어 있다.
         """
         if getattr(sys, 'frozen', False):
             bundle_dir = getattr(sys, '_MEIPASS', None)
@@ -177,11 +196,13 @@ class UIActions:
 
     @classmethod
     def install(cls, ui, source_path):
+        """UI 객체에 비차단 실행기를 설치하고 돌려준다."""
         original = type(ui).start_system
         compiled = compile_actions(cls._load_controller_source(source_path), original.__globals__)
         return cls(ui, compiled)
 
     def _kind(self, name, args, kwargs=None):
+        """작업 이름과 인자로 (긴급 여부, 시작 계열 여부, 중복 합치기 키)를 판정한다."""
         urgent = name in ('stop_system', 'stop_oce_turbulence', 'stop_cooling_mode', 'finish_cooling_mode',
                           'stop_vapor_sequence', 'finish_vapor_dry_mode')
         can_start = name in ('start_system', 'start_oce_turbulence', 'start_cooling_mode',
@@ -210,8 +231,8 @@ class UIActions:
                               and getattr(self.ui, '_last_oce_turbulence_cmd', None) != 0))
             can_start = (cmd.get('turbulence_cmd') == 1
                          or cmd.get('aerosol_supply_state') in (1, 2)) and not urgent
-            # Discrete OCE transitions are never overwritten by later 30Hz
-            # status packets. Continuous UI states still coalesce to one job.
+            # OCE 이산 상태 전환은 뒤에 오는 30Hz 상태 패킷이 덮어쓰지 않는다.
+            # 연속 UI 상태만 작업 하나로 합친다.
             key = None if cmd.get('_oce_discrete_transition') else 'oce-ui-command'
         elif name in ('start_system', 'stop_system', 'start_oce_turbulence',
                       'stop_oce_turbulence', 'start_cooling_mode', 'stop_cooling_mode',
@@ -222,7 +243,7 @@ class UIActions:
         return urgent, can_start, key
 
     def cancel_starts(self):
-        """Thread-safe: no Tk calls, so urgent OCE stop can invalidate queued ON."""
+        """스레드 안전(Tk 호출 없음): 긴급 OCE 정지가 대기 중인 ON 작업을 무효화할 수 있게 한다."""
         with self.lock:
             if self.current is not None and self.current.can_start:
                 self.current.cancelled = True
@@ -233,9 +254,13 @@ class UIActions:
             self.jobs = keep
 
     def submit(self, action_name, *args, **kwargs):
+        """제어 작업을 대기열에 넣고 Future를 돌려준다.
+
+        같은 키의 작업이 이미 대기 중이면 인자만 최신으로 바꾼다. 전원차단 금지 중에는 시작 작업을 거부한다.
+        """
         name = action_name
         if name == 'start_vapor_recording':
-            # Capture at the click, before this request can wait in the queue.
+            # 클릭 시점의 세대 번호를 잡아 둔다(대기열에서 기다리기 전에).
             kwargs.setdefault('_request_generation', getattr(self.ui, '_vapor_recording_generation', 0))
         urgent, can_start, key = self._kind(name, args, kwargs)
         selection_toggle = None
@@ -250,8 +275,8 @@ class UIActions:
                 result = Future(); result.cancel(); return result
             if urgent: self.cancel_starts()
             if name == 'apply_acm_ui_command' and args and args[0].get('_oce_discrete_transition'):
-                # A newly received physical transition supersedes any *older*
-                # continuous UI snapshot; do not remove transition events.
+                # 새로 받은 물리적 상태 전환은 *이전* 연속 UI 스냅샷을 대체한다.
+                # 단, 전환 이벤트 자체는 지우지 않는다.
                 keep = deque()
                 for pending in self.jobs:
                     if pending.key == 'oce-ui-command':
@@ -259,8 +284,8 @@ class UIActions:
                     else:
                         keep.append(pending)
                 self.jobs = keep
-            # A Tk toggle changes its state before calling us. Keep a queued
-            # selection from changing the conditions of an in-flight START.
+            # Tk 토글 버튼은 호출 전에 이미 상태가 바뀐다. 대기 중인 선택 변경이
+            # 진행 중인 START의 조건을 바꾸지 않도록 되돌려 둔다.
             if selection_toggle is not None and (self.current is not None or self.jobs):
                 selection_toggle[0].set_state(not selection_toggle[1])
             if key is not None:
@@ -280,7 +305,7 @@ class UIActions:
         return job.future
 
     def cancel_recording_starts(self):
-        """STOP recording invalidates both queued and already waiting STARTs."""
+        """기록 정지 시 대기 중이거나 이미 실행 중인 기록 시작 작업을 모두 무효화한다."""
         with self.lock:
             if self.current is not None and self.current.name == 'start_vapor_recording':
                 self.current.cancelled = True
@@ -291,23 +316,27 @@ class UIActions:
             self.jobs = keep
 
     def _schedule(self, delay=20):
+        """다음 _pump 실행을 예약한다."""
         if self.timer is None and not self.closed:
             self.timer = self.ui.after(delay, self._pump)
 
     def showerror(self, *args, **kwargs):
+        """현재 작업이 취소되지 않았을 때만 오류 대화상자를 띄운다."""
         if self.current is None or not self.current.cancelled:
             return self.messages.showerror(*args, **kwargs)
 
     async def invoke(self, action_name, *args, **kwargs):
+        """변환된 메서드(또는 외부에서 바꿔 끼운 원래 메서드)를 실행한다."""
         name = action_name
         original = self.originals[name]
-        # Keep explicit test/application overrides rather than compiling through them.
+        # 테스트나 애플리케이션이 명시적으로 바꿔 끼운 메서드는 컴파일본 대신 그대로 쓴다.
         if getattr(original, '__self__', None) is not self.ui:
             value = original(*args, **kwargs)
             return await value if inspect.isawaitable(value) else value
         return await self.compiled[name](self.ui, *args, **kwargs)
 
     def plc(self, method, *args, **kwargs):
+        """PLC 작업을 큐에 넣고 기다릴 객체를 돌려준다. 비상 관련 ON 명령에는 취소·외부정지 확인 가드를 붙인다."""
         from Plc_control import EMERGENCY_ON_COMMAND_ADDRESSES
         job = self.current
         guard = None
@@ -320,6 +349,7 @@ class UIActions:
         return _AwaitPLC(self.ui.plc_controller.submit(method, *args, guard=guard, **kwargs))
 
     def _pump(self):
+        """현재 작업 코루틴을 한 단계 진행한다. PLC Future가 끝나야 다음 단계로 넘어간다."""
         self.timer = None
         if self.closed: return
         if self.stepping:
@@ -364,6 +394,7 @@ class UIActions:
             if self.current is not None or self.jobs: self._schedule()
 
     def close(self):
+        """모든 작업을 취소하고 실행기를 닫는다."""
         with self.lock:
             self.closed = True
             self.cancel_starts()
@@ -379,18 +410,21 @@ class UIActions:
 
 
 class GraphRefresh:
-    """Keep all samples while coalescing expensive Canvas redraws."""
+    """샘플은 모두 유지하되, 비용이 큰 Canvas 다시 그리기는 interval_ms마다 한 번으로 합친다."""
     def __init__(self, ui, draw, interval_ms=100):
         self.ui, self.draw, self.interval_ms = ui, draw, interval_ms
         self.job = None
         self.closed = False
     def request(self):
+        """다시 그리기를 요청한다(이미 예약돼 있으면 무시)."""
         if self.job is None and not self.closed:
             self.job = self.ui.after(self.interval_ms, self._draw)
     def _draw(self):
+        """예약된 다시 그리기를 실행한다."""
         self.job = None
         if not self.closed: self.draw()
     def close(self):
+        """예약을 취소하고 닫는다."""
         self.closed = True
         if self.job is not None:
             self.ui.after_cancel(self.job)
@@ -398,6 +432,7 @@ class GraphRefresh:
 
 
 class BackgroundFiles:
+    """CSV 내보내기 같은 파일 작업을 별도 작업 스레드에서 실행하고, 끝나면 UI 스레드에서 success/failure를 호출한다."""
     def __init__(self, ui):
         from acm_side import SerialPLCJobs
         self.ui = ui
@@ -408,10 +443,12 @@ class BackgroundFiles:
     @property
     def pending(self): return any(not future.done() for future, _, _ in self.jobs)
     def submit(self, function, success, failure):
+        """파일 작업을 제출한다."""
         if self.closed: return
         self.jobs.append((self.worker.submit(function), success, failure))
         if self.timer is None: self.timer = self.ui.after(50, self._poll)
     def _poll(self):
+        """완료된 파일 작업을 확인해 콜백을 호출한다(50ms 주기)."""
         self.timer = None
         keep = []
         for future, success, failure in self.jobs:
@@ -424,6 +461,7 @@ class BackgroundFiles:
         self.jobs = keep
         if self.jobs: self.timer = self.ui.after(50, self._poll)
     def close(self):
-        # An active export finishes before the application closes.
+        """새 작업을 막고 진행 중인 내보내기가 끝날 때까지 기다린 뒤 닫는다."""
+        # 진행 중인 내보내기는 프로그램 종료 전에 끝까지 완료한다.
         self.closed = True
         self.worker.close()
