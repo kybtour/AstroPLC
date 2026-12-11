@@ -1,4 +1,11 @@
 # -*- coding: utf-8 -*-
+"""화면(UI) 디자인 모듈: 색상·글꼴 설정, 공통 위젯, 각 페이지 위젯 배치.
+
+페이지: main(메인), control(난류 제어), pattern(난류 패턴), vapor(수증기), heater_tuning(히터 튜닝).
+EquipmentUIDesign 믹스인은 위젯만 만들고, 버튼 동작(click_*, start_* 등)은 메인 컨트롤러가 구현한다.
+PLC 통신은 하지 않는다.
+"""
+
 # [2026-11-21 재검토 기준본] 최종 Design(7) 반영, 학습 진행 바 제거, 기록정지 클릭 허용
 # 아래 행 번호는 본 파일 최종본 기준; 이전 이력은 당시 버전 기준.
 # - build_vapor_page: 1015~1070행
@@ -42,11 +49,10 @@ TRANSMITTANCE_CHART_BOUNDS = (65, 18, 1135, 237)
 
 
 def vapor_elapsed_ticks(start: float, end: float, target_intervals: int = 10) -> list[tuple[float, str]]:
-    """Return aligned, readable time ticks for the current zoom and scroll window.
+    """현재 확대/스크롤 구간에 맞는 읽기 쉬운 경과시간 눈금 목록 [(초, 표시문자)]을 만든다.
 
-    Use 1/2/5 x 10^n seconds instead of formatting arbitrary fractional
-    scrollbar positions. A 50 s view uses 5 s ticks, 100 s -> 10 s, etc.
-    The elapsed axis stays anchored to absolute recording time while scrolled.
+    임의의 스크롤 위치 대신 1/2/5 x 10^n 초 간격을 쓴다. 50초 화면은 5초, 100초는 10초 간격 등.
+    스크롤해도 경과시간 축은 기록 시작 기준 절대 시간에 고정된다.
     """
     duration = end - start
     if not all(math.isfinite(v) for v in (start, end)) or duration <= 0:
@@ -56,7 +62,7 @@ def vapor_elapsed_ticks(start: float, end: float, target_intervals: int = 10) ->
     step = next((factor * magnitude for factor in (1, 2, 5, 10)
                  if factor * magnitude >= raw_step * (1.0 - 1e-12)),
                 10 * magnitude)
-    # Only use decimals when the entire visible time span calls for them.
+    # 보이는 시간 범위 전체가 소수가 필요할 때만 소수점을 쓴다.
     decimal_places = max(0, -math.floor(math.log10(step))) if step < 1 else 0
     first_index = math.ceil(start / step - 1e-9)
     last_index = math.floor(end / step + 1e-9)
@@ -66,13 +72,13 @@ def vapor_elapsed_ticks(start: float, end: float, target_intervals: int = 10) ->
         if start - 1e-8 <= t <= end + 1e-8:
             ticks.append((t, f"{t:.{decimal_places}f}"))
     return ticks
-# Turbulence temperature UI only: physical thermometer numbering 1..8.
-# PLC register reads and BIT evaluation retain their original D3070..D3077 order.
+# 난류 온도 화면 전용: 실제 온도계 번호 1~8 순서.
+# PLC 레지스터 읽기와 BIT 판정은 원래의 D3070~D3077 순서를 유지한다.
 TURBULENCE_SPACE_DISPLAY_ORDER = (4, 3, 5, 6, 8, 7, 1, 2)
 
 
 def turbulence_space_display_source(system: int, slot: int) -> tuple[int, int]:
-    """Return (source_system, source_slot) for a turbulence Space UI cell."""
+    """난류 Space 온도 화면 칸(system, slot)에 표시할 실제 센서의 (system, slot)을 돌려준다."""
     if system not in (1, 2) or slot not in (1, 2, 3, 4):
         raise ValueError("invalid turbulence Space display position")
     sensor_number = TURBULENCE_SPACE_DISPLAY_ORDER[(system - 1) * 4 + slot - 1]
@@ -137,6 +143,7 @@ def valve_button_text(
 
 
 class UIConfig:
+    """창 크기, 색상, 글꼴 등 화면 공통 설정값."""
     WINDOW_W = 1230
     WINDOW_H = 750
 
@@ -177,7 +184,7 @@ def _rounded_polygon(
     radius: int,
     **kwargs,
 ) -> int:
-    """기준 코드와 같은 둥근 버튼 외곽선을 그린다."""
+    """Canvas에 모서리가 둥근 사각형(다각형)을 그리고 도형 ID를 돌려준다(버튼 배경용)."""
     radius = max(2, min(radius, (x2 - x1) // 2, (y2 - y1) // 2))
     points = [
         x1 + radius, y1, x2 - radius, y1,
@@ -191,7 +198,7 @@ def _rounded_polygon(
 
 
 class GradientButton(tk.Canvas):
-    """기준 코드와 동일한 모양과 색상을 사용하는 토글 버튼."""
+    """Canvas로 그린 둥근 버튼. toggle=True면 누를 때마다 ON/OFF가 바뀌고 command(state)를 호출한다."""
 
     def __init__(
         self,
@@ -218,6 +225,7 @@ class GradientButton(tk.Canvas):
         enabled: bool = True,
         disabled_bg: str | None = None,
     ) -> None:
+        """버튼을 만들고 parent의 (x, y)에 배치한다. mode는 색상 계열(green/red/cyan/navy/outline 등)."""
         super().__init__(
             parent,
             width=width,
@@ -244,7 +252,7 @@ class GradientButton(tk.Canvas):
         self.border_width = border_width
         self.enabled = bool(enabled)
         self.disabled_bg = disabled_bg
-        # Only the static FOG/FAN view opts into an ON-colored locked button.
+        # 정적인 FOG/FAN 표시에서만 ON 색상의 잠긴 버튼을 쓴다.
         self._show_on_color_when_disabled = False
         self.configure(cursor="hand2" if self.enabled else "arrow")
         self.button_image = image
@@ -259,7 +267,7 @@ class GradientButton(tk.Canvas):
 
     @staticmethod
     def _bold_font(font):
-        """모든 공통 버튼 글씨를 굵게 표시한다."""
+        """글꼴 튜플을 굵은 글꼴로 바꾼다."""
         if not isinstance(font, tuple) or len(font) < 2:
             return font
         if len(font) == 2:
@@ -270,6 +278,7 @@ class GradientButton(tk.Canvas):
         return (font[0], font[1], styles)
 
     def _active_color(self) -> str:
+        """mode에 해당하는 강조 색상."""
         return {
             "green": UIConfig.GREEN,
             "red": UIConfig.RED,
@@ -281,6 +290,7 @@ class GradientButton(tk.Canvas):
         }.get(self.mode, UIConfig.GREEN)
 
     def _draw(self) -> None:
+        """현재 상태(ON/비활성/마우스 올림)에 맞춰 버튼을 다시 그린다."""
         self.delete("all")
         width = self.button_width
         height = self.button_height
@@ -347,6 +357,7 @@ class GradientButton(tk.Canvas):
         )
 
     def _clicked(self, _event=None) -> None:
+        """클릭 처리: 활성 상태면 토글하고 command를 호출한다."""
         if not self.enabled:
             return
         if self.toggle:
@@ -356,28 +367,33 @@ class GradientButton(tk.Canvas):
             self.command(self.state)
 
     def _entered(self, _event=None) -> None:
+        """마우스가 올라오면 강조 표시."""
         if not self.enabled:
             return
         self._hover = True
         self._draw()
 
     def _left(self, _event=None) -> None:
+        """마우스가 나가면 강조 해제."""
         self._hover = False
         self._draw()
 
     def set_state(self, state: bool) -> None:
+        """ON/OFF 표시 상태를 바꾼다(command는 호출하지 않음)."""
         if self.state == bool(state):
             return
         self.state = bool(state)
         self._draw()
 
     def set_enabled(self, enabled: bool) -> None:
+        """버튼 사용 가능 여부를 바꾼다."""
         self.enabled = bool(enabled)
         self._hover = False
         self.configure(cursor="hand2" if self.enabled else "arrow")
         self._draw()
 
     def set_text(self, text: str) -> None:
+        """버튼 문구를 바꾼다."""
         if self.base_text == text:
             return
         self.base_text = text
@@ -385,7 +401,7 @@ class GradientButton(tk.Canvas):
 
 
 class ValueEntry(tk.Entry):
-    """숫자 설정값을 입력하는 독립 텍스트 박스."""
+    """숫자 입력칸(테두리 포함). 숫자로 해석할 수 없는 입력은 막는다."""
 
     def __init__(
         self,
@@ -399,6 +415,7 @@ class ValueEntry(tk.Entry):
         bg: str = UIConfig.ENTRY_BG,
         fg: str = UIConfig.BLACK,
     ) -> None:
+        """입력칸을 만들고 배치한다."""
         self.var = tk.StringVar(value=str(value))
         self.border = tk.Frame(parent, bg=UIConfig.INPUT_BORDER)
         self.border.place(x=x - 1, y=y - 1, width=width + 2, height=height + 2)
@@ -424,6 +441,7 @@ class ValueEntry(tk.Entry):
 
     @staticmethod
     def _validate_input(new_value: str) -> bool:
+        """입력 중간 상태('', '-', '.')를 포함해 숫자로 해석 가능한지 검사한다."""
         if new_value in ("", "-", ".", "-."):
             return True
         try:
@@ -433,16 +451,18 @@ class ValueEntry(tk.Entry):
             return False
 
     def get_value(self) -> float | str:
+        """입력값(숫자면 float, 아니면 문자열)."""
         return numeric_or_text(self.var.get())
 
     def set_value(self, value: object) -> None:
+        """입력값을 바꾼다(같으면 무시)."""
         text = str(value)
         if self.var.get() != text:
             self.var.set(text)
 
 
 class StatusBox(tk.Label):
-    """장비에서 읽은 현재값을 표시하는 독립 텍스트 박스."""
+    """읽기 전용 상태 표시 상자(테두리 포함)."""
 
     def __init__(
         self,
@@ -456,6 +476,7 @@ class StatusBox(tk.Label):
         bg: str = UIConfig.STATUS_BG,
         fg: str = UIConfig.BLACK,
     ) -> None:
+        """상태 상자를 만들고 배치한다."""
         self.var = tk.StringVar(value=str(value))
         self.border = tk.Frame(parent, bg=UIConfig.INPUT_BORDER)
         self.border.place(x=x - 1, y=y - 1, width=width + 2, height=height + 2)
@@ -474,20 +495,23 @@ class StatusBox(tk.Label):
         self.lift()
 
     def set_value(self, value: object) -> None:
+        """표시값을 바꾼다(같으면 무시)."""
         text = str(value)
         if self.var.get() != text:
             self.var.set(text)
 
 
 class TransmittanceStatusBox(StatusBox):
-    """현재 투과율을 정수 %로 표시한다(내부 계산값은 유지)."""
+    """투과율 표시 상자. 숫자를 정수 %로 표시하고, 무효값은 '--'."""
 
     def __init__(self, parent: tk.Misc, x: int, y: int, width: int,
                  height: int, value: str = "0", **kwargs) -> None:
+        """투과율 상자를 만든다."""
         super().__init__(parent, x, y, width, height, value, **kwargs)
         self.set_value(value)
 
     def set_value(self, value: object) -> None:
+        """투과율 값을 정수로 반올림해 표시한다."""
         try:
             number = float(value)
             text = f"{number:.0f}" if math.isfinite(number) else "--"
@@ -498,7 +522,7 @@ class TransmittanceStatusBox(StatusBox):
 
 
 class NumericValueLabel(tk.Label):
-    """단위를 유지하면서 키패드로 숫자만 변경하는 표시 라벨."""
+    """값 뒤에 단위를 붙여 표시하는 라벨."""
 
     def __init__(
         self,
@@ -513,6 +537,7 @@ class NumericValueLabel(tk.Label):
         bg: str = UIConfig.GROUP_BG,
         fg: str = UIConfig.BLACK,
     ) -> None:
+        """라벨을 만들고 배치한다."""
         self.value = str(value)
         self.unit = unit
         super().__init__(
@@ -525,21 +550,25 @@ class NumericValueLabel(tk.Label):
         self.place(x=x, y=y, width=width, height=height)
 
     def _display_text(self) -> str:
+        """값+단위 표시 문자열."""
         return f"{self.value}{self.unit}"
 
     def get_text_value(self) -> str:
+        """단위 없는 값 문자열."""
         return self.value
 
     def get_value(self) -> float | str:
+        """값(숫자면 float)."""
         return numeric_or_text(self.value)
 
     def set_value(self, value: str) -> None:
+        """값을 바꾸고 표시를 갱신한다."""
         self.value = str(value)
         self.configure(text=self._display_text())
 
 
 class GroupBox(tk.Frame):
-    """제목과 내용 영역을 가진 공통 그룹 테두리."""
+    """제목 줄이 있는 그룹 상자 프레임."""
 
     def __init__(
         self,
@@ -555,6 +584,7 @@ class GroupBox(tk.Frame):
         title_height: int = 31,
         title_font=UIConfig.FONT_BOLD,
     ) -> None:
+        """그룹 상자를 만들고 배치한다."""
         super().__init__(
             parent,
             bg=bg,
@@ -598,14 +628,14 @@ class EquipmentUIDesign:
         self.show_page("main")
 
     def _configure_window(self) -> None:
-        """고정 크기 메인 창의 공통 속성을 설정한다."""
+        """창 제목·크기·배경을 설정한다."""
         self.title("대기환경 모사장비")
         self.geometry(f"{UIConfig.WINDOW_W}x{UIConfig.WINDOW_H}")
         self.resizable(False, False)
         self.configure(bg=UIConfig.MAIN_BG)
 
     def _create_pages(self) -> None:
-        """모든 화면이 공유하는 컨테이너와 페이지 프레임을 만든다."""
+        """페이지 프레임들을 만든다."""
         self.page_container = tk.Frame(self, bg=UIConfig.MAIN_BG)
         self.page_container.place(x=0, y=0, width=UIConfig.WINDOW_W, height=UIConfig.WINDOW_H)
         self.pages = {
@@ -629,6 +659,7 @@ class EquipmentUIDesign:
         text: str,
         font=UIConfig.FONT_TITLE,
     ) -> tk.Label:
+        """남색 제목 띠 라벨을 만든다."""
         label = tk.Label(
             parent, text=text, bg=UIConfig.HEADER_BG, fg=UIConfig.WHITE,
             font=font, highlightbackground=UIConfig.BORDER,
@@ -645,6 +676,7 @@ class EquipmentUIDesign:
         width: int,
         height: int,
     ) -> None:
+        """시계 라벨을 만든다(시각 갱신은 메인 컨트롤러가 함)."""
         label = tk.Label(
             parent, text="", bg=UIConfig.HEADER_BG, fg=UIConfig.WHITE,
             font=(UIConfig.FONT, 22, "bold"), anchor="e", padx=10,
@@ -656,6 +688,7 @@ class EquipmentUIDesign:
         self, parent: tk.Misc, page_name: str,
         x: int, y: int, width: int, height: int,
     ) -> None:
+        """페이지 상단 머리글(장비 이름, 시계, 화면 전환 버튼)을 만든다."""
         header = tk.Frame(parent, bg=UIConfig.HEADER_BG)
         header.place(x=x, y=y, width=width, height=height)
         tk.Label(
@@ -687,6 +720,7 @@ class EquipmentUIDesign:
         self.control_mode_buttons[page_name] = buttons
 
     def build_main_page(self) -> None:
+        """메인 화면: 메뉴 카드(난류/수증기/히터 튜닝)와 PBIT 상태."""
         page = self.pages["main"]
         outer = tk.Frame(page, bg=UIConfig.MAIN_BG)
         outer.place(x=15, y=10, width=1200, height=705)
@@ -719,7 +753,7 @@ class EquipmentUIDesign:
         self.build_main_pbit_status(outer)
 
     def build_main_pbit_status(self, parent: tk.Misc) -> None:
-        """첫 메인화면 하단에만 PBIT 판정 결과를 표시한다."""
+        """메인 화면의 PBIT(전원 투입 자가진단) 결과 표시 영역을 만든다."""
         panel = tk.Frame(
             parent,
             bg=UIConfig.WHITE,
@@ -761,7 +795,7 @@ class EquipmentUIDesign:
         )
         self.pbit_status_label.place(x=338, y=2, width=630, height=36)
 
-        # Same outline/button styling as the existing HMI; no result export.
+        # 기존 HMI와 같은 외곽선/버튼 모양. 결과 내보내기 없음.
         self.pbit_detail_button = GradientButton(
             panel, text="결과 보기", x=995, y=3, width=140, height=34,
             toggle=False, mode="outline", radius=6,
@@ -780,7 +814,7 @@ class EquipmentUIDesign:
         )
 
     def set_pbit_result(self, passed: bool | None) -> None:
-        """진행중(None)과 완료된 정상/불량 결과를 구분해 표시한다."""
+        """PBIT 결과 표시를 바꾼다(True 정상, False 불량, None 진행중)."""
         color = (UIConfig.CYAN if passed is None
                  else UIConfig.GREEN if passed else UIConfig.ORANGE)
         result_text = "진행중" if passed is None else "정상" if passed else "불량"
@@ -797,10 +831,9 @@ class EquipmentUIDesign:
         self.refresh_pbit_detail()
 
     def show_pbit_detail(self) -> None:
-        """Show an 11-item PBIT list in the original HMI theme.
+        """11개 항목 PBIT 상세 목록 팝업을 기존 HMI 디자인으로 띄운다.
 
-        Only the upper-right X closes the popup. No footer buttons, icons,
-        CSV export, fabricated test readings, or extra PLC I/O.
+        오른쪽 위 X로만 닫는다. 하단 버튼, 아이콘, CSV 내보내기, 가짜 시험값, 추가 PLC 입출력은 없다.
         """
         popup = getattr(self, "_pbit_detail_window", None)
         if popup is not None:
@@ -823,7 +856,7 @@ class EquipmentUIDesign:
         self._pbit_detail_summary = None
         self._pbit_detail_verdict_labels = []
 
-        # Center relative to HMI, clamped to visible screen coordinates.
+        # HMI 가운데에 두되, 화면에 보이는 좌표 안으로 제한한다.
         self.update_idletasks()
         x = self.winfo_rootx() + (self.winfo_width() - width) // 2
         y = self.winfo_rooty() + (self.winfo_height() - height) // 2
@@ -844,8 +877,8 @@ class EquipmentUIDesign:
             anchor="w", padx=26,
         )
         title.place(x=0, y=0, width=width - 75, height=51)
-        # Draw the X as canvas text so its visual baseline can be raised
-        # without moving or shrinking the close button's clickable region.
+        # X를 Canvas 글자로 그려, 닫기 버튼의 클릭 영역을 옮기거나 줄이지 않고
+        # 글자 기준선만 올릴 수 있게 한다.
         close_x = tk.Canvas(
             header, bg=UIConfig.HEADER_BG, bd=0, highlightthickness=0,
             cursor="hand2",
@@ -873,7 +906,7 @@ class EquipmentUIDesign:
         popup.bind("<Escape>", close_popup)
         popup.protocol("WM_DELETE_WINDOW", close_popup)
 
-        # Custom titlebar can be dragged like a desktop dialog.
+        # 직접 만든 제목줄을 끌어서 창을 옮길 수 있다.
         drag = {"x": 0, "y": 0}
         def drag_start(event):
             drag["x"] = event.x_root - popup.winfo_x()
@@ -897,7 +930,7 @@ class EquipmentUIDesign:
         )
         self._pbit_detail_summary.place(x=103, y=10, width=125, height=48)
 
-        # Plain list with grid separators; verdicts are colored TEXT, not pills.
+        # 격자 구분선이 있는 단순 목록. 판정은 색 글자로만 표시한다.
         table_x, table_y, table_w = 28, 70, 882
         header_h, row_h = 36, 36
         col_widths = (78, 300, 355, 149)
@@ -923,7 +956,7 @@ class EquipmentUIDesign:
             if i % 2:
                 tk.Frame(table, bg="#F7FAFE").place(
                     x=1, y=yrow, width=table_w - 3, height=row_h - 1)
-            # section separator before aerosol rows
+            # 에어로졸 항목 앞의 구분선
             if i == 5:
                 tk.Frame(table, bg=UIConfig.NAVY).place(
                     x=0, y=yrow, width=table_w, height=2)
@@ -951,7 +984,7 @@ class EquipmentUIDesign:
             verdict.place(x=sum(col_widths[:3]) + 2, y=yrow + 2,
                           width=col_widths[3] - 4, height=row_h - 3)
             self._pbit_detail_verdict_labels.append(verdict)
-        # Keep outer/inner borders visible over the alternating row backgrounds.
+        # 줄마다 바뀌는 배경 위로 바깥/안쪽 테두리가 보이게 유지한다.
         tk.Frame(table, bg=UIConfig.BORDER).place(x=0, y=0, width=table_w, height=1)
         tk.Frame(table, bg=UIConfig.BORDER).place(x=0, y=header_h - 1,
                                                  width=table_w, height=1)
@@ -962,10 +995,10 @@ class EquipmentUIDesign:
         for xbound in xbounds:
             tk.Frame(table, bg=UIConfig.DIVIDER).place(
                 x=xbound, y=0, width=1, height=table_h)
-        # Draw a uniform 2px frame in the parent after every table row.
-        # Borders rendered only as table children can be clipped by the
-        # frame's highlight region; in particular the bottom edge looked
-        # thinner than the other three edges on Windows.
+        # 표의 각 행 뒤에 부모 프레임에 균일한 2px 테두리를 그린다.
+        # 표 자식 위젯으로만 그린 테두리는 프레임 강조 영역에 잘릴 수 있고,
+        # 특히 Windows에서 아래쪽 테두리가 다른 세 변보다
+        # 얇아 보였다.
         border_px = 2
         for edge in (
             (table_x, table_y, table_w, border_px),
@@ -982,7 +1015,7 @@ class EquipmentUIDesign:
         self.refresh_pbit_detail()
 
     def refresh_pbit_detail(self) -> None:
-        """Refresh the display from cached initial PBIT, without PLC polling."""
+        """PLC를 다시 읽지 않고 저장된 초기 PBIT 결과로 팝업 표시를 갱신한다."""
         popup = getattr(self, "_pbit_detail_window", None)
         if popup is None:
             return
@@ -1013,7 +1046,7 @@ class EquipmentUIDesign:
             )
 
     def build_vapor_page(self) -> None:
-        """수증기 전용 화면: 그래프 / 기록 도구 / 4개 제어 패널."""
+        """수증기 화면: 투과율 그래프, 측정값 표시, 제어 패널."""
         page = self.pages["vapor"]
         outer = tk.Frame(page, bg=UIConfig.MAIN_BG)
         outer.place(x=15, y=8, width=1200, height=742)
@@ -1070,10 +1103,11 @@ class EquipmentUIDesign:
                        mode="navy", command=lambda _s: self.show_page("main"))
 
     def draw_transmittance_chart(self, chart: tk.Canvas) -> None:
+        """투과율 그래프의 고정 배경(가로 격자, % 눈금)을 그린다."""
         left, top, right, bottom = TRANSMITTANCE_CHART_BOUNDS
 
-        # Vertical grid lines are redrawn with the actual elapsed-time ticks.
-        # Fixed pixel lines drift away from their labels after scrolling/zooming.
+        # 세로 격자선은 실제 경과시간 눈금에 맞춰 다시 그린다.
+        # 고정 픽셀 선은 스크롤/확대 후 눈금 글자와 어긋나기 때문이다.
 
         for value in range(0, 101, 10):
             y = bottom - (value / 100) * (bottom - top)
@@ -1090,7 +1124,10 @@ class EquipmentUIDesign:
         self.draw_transmittance_data()
 
     def draw_transmittance_reference(self) -> None:
-        """선택 파장 목표선 / 비선택 파장 실측 중앙값(median) 수평선 표시."""
+        """선택된 레이저의 목표 투과율 가로선을 그래프에 그린다.
+
+        (비선택 파장은 위의 continue 때문에 실제로는 그리지 않는다. 중앙값 점선 코드는 남아 있음.)
+        """
         import statistics
         left, top, right, bottom = TRANSMITTANCE_CHART_BOUNDS
         chart = self.vapor_chart
@@ -1130,7 +1167,7 @@ class EquipmentUIDesign:
                               tags="vapor_reference")
 
     def draw_transmittance_data(self) -> None:
-        """전체 기록 중 현재 시간 창만 그린다. 스크롤 중에도 기록은 계속한다."""
+        """기록된 투과율 데이터를 현재 시간 창에 맞춰 그래프에 그린다."""
         chart = self.vapor_chart
         for tag in ("vapor_data", "vapor_time_axis", "vapor_legend"):
             chart.delete(tag)
@@ -1369,7 +1406,7 @@ class EquipmentUIDesign:
         width: int,
         height: int,
     ) -> None:
-        """589/1064 그래프 표시용 독립 체크박스를 만든다."""
+        """레이저(589/1064) 선택 버튼을 만든다."""
         if self.check_indicator_image.width() > 16:
             self.check_indicator_image = self.check_indicator_image.subsample(2, 2)
             self.uncheck_indicator_image = (
@@ -1404,6 +1441,7 @@ class EquipmentUIDesign:
         x: int, y: int, width: int, height: int, initial_on: bool,
         *, state_separator: str = " ", button_mode: str = "green",
     ) -> None:
+        """수증기 장치(FOG/FAN 등) ON/OFF 토글 버튼을 만든다. 누르면 click_vapor_device 호출."""
         button = GradientButton(
             parent, f"{label}{state_separator}{state_text(initial_on)}",
             x, y, width, height, on=initial_on, mode=button_mode,
@@ -1416,6 +1454,7 @@ class EquipmentUIDesign:
         self.vapor_buttons[name] = button
 
     def build_control_page(self) -> None:
+        """난류 제어 화면: 구간 선택, 밸브, 히터/쿨러 상태, FAN 선택."""
         page = self.pages["control"]
         outer = tk.Frame(page, bg=UIConfig.MAIN_BG)
         outer.place(x=15, y=8, width=1200, height=710)
@@ -1447,8 +1486,8 @@ class EquipmentUIDesign:
             on=True, mode="navy", active_text_color=UIConfig.WHITE,
             font=(UIConfig.FONT, 14), command=lambda _s: self.show_page("main"),
         )
-        # The heater PID page follows the existing full-screen turbulence
-        # pattern editor; navigation must not start a PLC tuning command.
+        # 히터 PID 화면은 기존 전체 화면 난류 패턴 편집기를 따른다.
+        # 화면 이동만으로 PLC 튜닝 명령을 시작하면 안 된다.
         GradientButton(
             outer, "히터 튜닝", 173, 656, 165, 42,
             on=False, mode="green", toggle=False,
@@ -1500,6 +1539,7 @@ class EquipmentUIDesign:
         )
 
     def build_zone_area(self, panel: tk.Misc) -> None:
+        """난류강도 설정구간(1-1 ~ 3-10) 선택 버튼 영역을 만든다."""
         box = GroupBox(
             panel,
             10,
@@ -1543,7 +1583,7 @@ class EquipmentUIDesign:
         )
 
     def build_valve_group(self, panel: tk.Misc) -> None:
-        """밸브1 IN/OUT을 냉각수 순환 버튼으로 통합한다."""
+        """밸브 OPEN/CLOSE 버튼 그룹을 만든다."""
 
         tk.Label(
             panel,
@@ -1580,7 +1620,7 @@ class EquipmentUIDesign:
         )
 
     def select_pattern_zone(self, zone: int, state: bool) -> None:
-        """현재 상위 구간의 세부 구간 선택과 패턴 제목을 함께 갱신한다."""
+        """패턴 편집 대상 구간을 선택한다."""
         self.click_zone(zone, state)
         if state and self.current_zone == zone:
             self.selected_pattern_section = (
@@ -1588,7 +1628,7 @@ class EquipmentUIDesign:
             )
 
     def open_pattern_page(self, section: str | None = None) -> None:
-        """선택한 구간의 전체 명칭을 제목에 표시하고 패턴 화면을 연다."""
+        """난류 패턴 설정 화면을 연다."""
         if section is not None:
             self.selected_pattern_section = section
         self.pattern_title.configure(
@@ -1597,6 +1637,7 @@ class EquipmentUIDesign:
         self.show_page("pattern")
 
     def build_system_area(self, panel: tk.Misc) -> None:
+        """난류 모사 히터/쿨러 상태 영역을 만든다."""
         self.system_select_buttons = []
 
         top = tk.Frame(
@@ -1630,6 +1671,7 @@ class EquipmentUIDesign:
         self.build_fan_group(panel, 415, 363, 399, 215, 2)
 
     def build_system_labels(self, parent: tk.Misc) -> None:
+        """상태 영역 왼쪽의 행 제목(Heating, Cooling, 풍량, Space)을 만든다."""
         bg = UIConfig.GROUP_BG
         labels = (
             "Heating(℃)",
@@ -1659,6 +1701,7 @@ class EquipmentUIDesign:
         parent: tk.Misc,
         system: int,
     ) -> GradientButton:
+        """히터 계통 하나의 설정값/현재값/동작 표시 칸을 만든다."""
         bg = UIConfig.GROUP_BG
         # 설정값 앞의 동작 표시등 공간을 확보한다.
         setting_x, setting_width = 30, 140
@@ -1754,7 +1797,7 @@ class EquipmentUIDesign:
             self.textboxes[f"system{system}_{field}_set"] = entry
             if field == "heating":
                 # 히터 현재값: 실제 온도 / PID 출력률(%), 각 67px.
-                # D3042, D3046 / D3090, D3092 are read separately.
+                # D3042, D3046 / D3090, D3092는 따로 읽는다.
                 # '100.0%'까지 표시되도록 출력률 칸만 12pt로 조절.
                 for index, initial in enumerate((value, "0.0%")):
                     box_x, box_width = paired_box_layout[index + 2]
@@ -1806,6 +1849,7 @@ class EquipmentUIDesign:
         height: int,
         system: int,
     ) -> None:
+        """히터·쿨러 FAN 선택 버튼 그룹을 만든다."""
         group = GroupBox(
             panel, x, y, width, height, f"{system} 히터 · 쿨러 FAN 선택",
             bg=UIConfig.GROUP_BG, title_font=(UIConfig.FONT, 14, "bold"),
@@ -1865,7 +1909,7 @@ class EquipmentUIDesign:
         *,
         duration_ms: int = 1500,
     ) -> None:
-        """기준 화면처럼 버튼 없는 중앙 안내창을 잠시 표시한다."""
+        """안내 팝업을 띄운다."""
         if self._notice_popup is not None and self._notice_popup.winfo_exists():
             self._notice_popup.destroy()
 
@@ -1893,6 +1937,7 @@ class EquipmentUIDesign:
         popup.after(duration_ms, lambda p=popup: self.close_notice_popup(p))
 
     def close_notice_popup(self, popup: tk.Toplevel) -> None:
+        """안내 팝업을 닫는다."""
         try:
             if popup.winfo_exists():
                 popup.destroy()
@@ -1902,6 +1947,7 @@ class EquipmentUIDesign:
             self._notice_popup = None
 
     def build_pattern_page(self) -> None:
+        """난류 패턴 설정 화면: 히터별 6단계 FAN 패턴과 유지시간."""
         page = self.pages["pattern"]
         outer = tk.Frame(page, bg=UIConfig.MAIN_BG)
         outer.place(x=15, y=8, width=1200, height=734)
@@ -1951,6 +1997,7 @@ class EquipmentUIDesign:
         y: int,
         frame_width: int,
     ) -> tuple[list[GradientButton], ValueEntry]:
+        """패턴 단계 1개(FAN 버튼 8개 + 유지시간 입력)를 만든다."""
         frame = tk.Frame(
             parent, bg=UIConfig.GROUP_BG,
             highlightbackground=UIConfig.BORDER, highlightthickness=1,
@@ -1998,15 +2045,15 @@ class EquipmentUIDesign:
         return buttons, duration
 
     def build_heater_tuning_page(self) -> None:
-        """Full-page PID table matching the 1-1~3-10 turbulence layout.
+        """1-1 ~ 3-10 난류 구간 배치와 같은 전체 화면 PID 표.
 
-        The start/stop controls use the dedicated heater PLC tuning runtime.
+        시작/정지 버튼은 히터 PLC 튜닝 전용 기능(heater_tuning_runtime)을 쓴다.
         """
         page = self.pages["heater_tuning"]
         outer = tk.Frame(page, bg=UIConfig.MAIN_BG)
         outer.place(x=15, y=8, width=1200, height=734)
 
-        # Back button is a separate 42 px high control BESIDE the title box.
+        # 뒤로 버튼은 제목 상자 *옆*의 별도 42px 높이 버튼이다.
         GradientButton(
             outer, "이전화면", 18, 12, 138, 42,
             on=True, mode="navy", toggle=False,
@@ -2020,7 +2067,7 @@ class EquipmentUIDesign:
         )
         self.add_clock(outer, 851, 13, 314, 40)
 
-        # Two heaters; each has 30 rows of independent P/I/D settings.
+        # 히터 2대, 각각 30개 구간의 독립 P/I/D 설정.
         self.heater_pid_entries = {}
         for heater, (left, box_width) in enumerate(((18, 572), (604, 571)), 1):
             panel = tk.Frame(
@@ -2078,7 +2125,7 @@ class EquipmentUIDesign:
                         self.heater_pid_entries[(heater, key, field)] = entry
 
         self.heater_tuning_section_var = tk.StringVar(value="1-1구간")
-        # The dropdown is read-only to prevent invalid section names.
+        # 잘못된 구간 이름을 막기 위해 드롭다운은 읽기 전용이다.
         from tkinter import ttk
         style = ttk.Style(outer)
         style.configure(
