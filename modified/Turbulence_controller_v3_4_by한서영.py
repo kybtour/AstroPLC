@@ -1,3 +1,20 @@
+"""대기환경 모사장비 메인 제어 프로그램 (Tkinter HMI, v3.4).
+
+구성:
+- 상단 상수: 실행 모드(ENABLE_PLC, ENABLE_OCE_COMM, DEBUG_MODE), 화면 갱신 주기, PLC 주소표
+  (히터/칠러/FAN/밸브/풍량/수증기 FOG·FAN·레이저·파워미터·열선).
+- EquipmentUI: 화면(Design.EquipmentUIDesign) + 히터 튜닝(HeaterTuneMixin) + 운전 로직.
+  · 시작: PLC 연결 → PBIT → 상태 읽기 스레드 → 첫 CBIT/하트비트 확인 → OCE(SICD) 서버 시작.
+  · 난류 모듈: 구간(1-1~3-10) 선택, 히터/칠러 운전, FAN 패턴 순환, 냉각모드.
+  · 수증기 모듈: FOG/FAN 수동 제어, 투과율 자동제어(vapor_control), 그래프·분석 로그.
+  · OCE 명령 처리: 비상정지, IBIT, 종료준비, 난류/에어로졸 원격 운전.
+  · 종료: 모든 출력 OFF 후 PLC 연결 해제.
+- PLC 입출력은 QueuedPLCController 전용 스레드에서 실행되며, ui_async가 이 파일 소스를 읽어
+  PLC를 쓰는 메서드를 비차단 코루틴으로 다시 컴파일한다(메서드 이름을 바꿀 때 주의).
+
+수정 이력: 26.12.11 수정 구간은 '##### 수정 26.12.11 ###' 표시 참고.
+"""
+
 # v3.2.4_261128 : 팬순서 변경(178)
 
 from __future__ import annotations
@@ -135,7 +152,7 @@ BASIC_FAN_KEYS = tuple(
     (system, is_heater, fan_no)
     for system in SYSTEMS for is_heater, fan_no in FAN_LAYOUT
 )
-# 100ms: dual laser raw, 200ms: operation/fog, 500ms: RPM and temperatures.
+# 100ms: 두 레이저 원시값, 200ms: 운전상태/FOG, 500ms: RPM과 온도.
 STATUS_REFRESH_MS = 100
 STATUS_MEDIUM_REFRESH_MS = 200
 STATUS_SLOW_REFRESH_MS = 500
@@ -146,7 +163,7 @@ BUTTON_FEEDBACK_MS = 1000
 AIRFLOW_PLC_SCALE = 10  # PC 100.0% = PLC DINT 1000
 TEMPERATURE_PLC_SCALE = 10  # PC 35.0℃ = PLC 1워드 350
 VAPOR_PERCENT_PLC_SCALE = 10  # PC 80.0% = PLC DINT 800
-OCE_VAPOR_READY_TOLERANCE_PERCENT = 5.0  # optical percentage points
+OCE_VAPOR_READY_TOLERANCE_PERCENT = 5.0  # 투과율 %p
 SPACE_TEMPERATURE_START_DEVICE = "D3070"
 SPACE_TEMPERATURE_COUNT = 8
 VAPOR_SPACE_TEMPERATURE_DEVICE = "D3078"
@@ -172,8 +189,8 @@ PBIT_PROGRAM_D_DEVICES = (
 
 # 선택 시스템 히터의 RUN/STOP 명령 주소
 HEATER_COMMAND_DEVICES = {
-    1: {True: "M1005", False: "M1015"},  # Heater AMC
-    2: {True: "M1025", False: "M1035"},  # Heater BMC
+    1: {True: "M1005", False: "M1015"},  # 히터 AMC
+    2: {True: "M1025", False: "M1035"},  # 히터 BMC
 }
 
 # START/STOP에서 사용하는 공용 칠러 RUN/STOP 명령 (전원 명령과 별도).
@@ -181,8 +198,8 @@ SYSTEM_OPERATION_COMMAND_DEVICES = {True: "M1745", False: "M1755"}
 
 # Heater AMC/BMC 실제 ON RUN 상태
 HEATER_RUN_STATUS_DEVICES = {
-    1: "M1003",  # Heater AMC ON RUN
-    2: "M1023",  # Heater BMC ON RUN
+    1: "M1003",  # 히터 AMC ON RUN
+    2: "M1023",  # 히터 BMC ON RUN
 }
 
 # 칠러 전원 ON/OFF 제어는 사용하지 않는다. 공용 RUN/STOP만 제어한다.
@@ -190,7 +207,7 @@ CHILLER_RUN_STATUS_DEVICE = "M1743"
 
 # (시스템 번호, H.FAN 여부, 팬 번호): {ON 주소, OFF 주소}
 FAN_COMMAND_DEVICES = {
-    # Heater Fan
+    # 히터 FAN
     (1, True, 1): {True: "M1045", False: "M1055"}, #1
     (1, True, 2): {True: "M1065", False: "M1075"}, #2
     (1, True, 4): {True: "M1085", False: "M1095"}, #3
@@ -201,7 +218,7 @@ FAN_COMMAND_DEVICES = {
     (2, True, 3): {True: "M1165", False: "M1175"},
     (2, True, 4): {True: "M1185", False: "M1195"},
 
-    # Cooler Fan
+    # 쿨러 FAN
     (1, False, 2): {True: "M1205", False: "M1215"},
     (1, False, 1): {True: "M1225", False: "M1235"},
     (1, False, 4): {True: "M1245", False: "M1255"},
@@ -223,22 +240,22 @@ VALVE_COMMAND_DEVICES = {
 
 # 난류모사 화면의 H.wind/C.wind 설정값
 AIRFLOW_SETPOINT_DEVICES = {
-    "system1_hwind1_set": "D3000",  # HEATER A FAN1
-    "system1_hwind2_set": "D3002",  # HEATER A FAN2
-    "system1_hwind3_set": "D3006",  # HEATER A FAN3
-    "system1_hwind4_set": "D3004",  # HEATER A FAN4
-    "system2_hwind1_set": "D3010",  # HEATER B FAN1
-    "system2_hwind2_set": "D3008",  # HEATER B FAN2
-    "system2_hwind3_set": "D3012",  # HEATER B FAN3
-    "system2_hwind4_set": "D3014",  # HEATER B FAN4
-    "system1_cwind1_set": "D3102",  # COOLER A FAN1
-    "system1_cwind2_set": "D3100",  # COOLER A FAN2
-    "system1_cwind3_set": "D3106",  # COOLER A FAN3
-    "system1_cwind4_set": "D3104",  # COOLER A FAN4
-    "system2_cwind1_set": "D3108",  # COOLER B FAN1
-    "system2_cwind2_set": "D3110",  # COOLER B FAN2
-    "system2_cwind3_set": "D3112",  # COOLER B FAN3
-    "system2_cwind4_set": "D3114",  # COOLER B FAN4
+    "system1_hwind1_set": "D3000",  # 히터 A FAN1
+    "system1_hwind2_set": "D3002",  # 히터 A FAN2
+    "system1_hwind3_set": "D3006",  # 히터 A FAN3
+    "system1_hwind4_set": "D3004",  # 히터 A FAN4
+    "system2_hwind1_set": "D3010",  # 히터 B FAN1
+    "system2_hwind2_set": "D3008",  # 히터 B FAN2
+    "system2_hwind3_set": "D3012",  # 히터 B FAN3
+    "system2_hwind4_set": "D3014",  # 히터 B FAN4
+    "system1_cwind1_set": "D3102",  # 쿨러 A FAN1
+    "system1_cwind2_set": "D3100",  # 쿨러 A FAN2
+    "system1_cwind3_set": "D3106",  # 쿨러 A FAN3
+    "system1_cwind4_set": "D3104",  # 쿨러 A FAN4
+    "system2_cwind1_set": "D3108",  # 쿨러 B FAN1
+    "system2_cwind2_set": "D3110",  # 쿨러 B FAN2
+    "system2_cwind3_set": "D3112",  # 쿨러 B FAN3
+    "system2_cwind4_set": "D3114",  # 쿨러 B FAN4
 }
 
 # 수증기 모사모듈 열선 온도 설정값/현재값
@@ -261,7 +278,7 @@ POWER_METER_PLC_SCALE = 1000
 
 
 def pm101_mw_to_plc_dint(measured_mw: float) -> int:
-    """Convert serial mW sample to a signed PLC DINT, preserving 0.001mW."""
+    """PM101 mW 측정값을 PLC용 signed DINT(mW x 1000, 0.001mW 해상도)로 바꾼다."""
     measured_mw = float(measured_mw)
     if not math.isfinite(measured_mw) or measured_mw < 0.0:
         raise ValueError("PM101 측정값은 0 이상의 유한한 mW 값이어야 합니다.")
@@ -305,14 +322,16 @@ def application_directory() -> Path:
 
 
 class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
+    """장비 제어 메인 창. 화면 생성, PLC/OCE 통신 시작, 각 모듈 운전 로직을 모두 담당한다."""
     def __init__(self) -> None:
+        """창을 만들고 상태 변수, 설정 파일, 화면, PLC 연결과 주기 작업을 순서대로 초기화한다."""
         super().__init__()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self._initialize_state()
         reset_pm101_command_states()
         self._pm101_ui_power_revision = -1
-        # Shared atomic writer for automatic references and critical pattern DAT saves.
+        # 자동 기준값 저장과 중요한 패턴 DAT 저장이 함께 쓰는 원자적 저장기.
         self._dat_writer = AtomicDATWriter()
         self._heater_tune_init()
         app_directory = application_directory()
@@ -353,8 +372,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                        self._vapor_dirty_entries.add(entry), add="+")
             entry.bind("<Return>", lambda _event, entry=entry:
                        self.apply_keypad_value(entry, entry.get_value()), add="+")
-        # Unlike the live measurements, this is a PLC setting. Apply manual
-        # typing when the field loses focus as well as on Enter/keypad OK.
+        # 실시간 측정값과 달리 이 값은 PLC 설정값이다. 엔터/키패드 확인뿐 아니라
+        # 입력칸에서 포커스가 벗어날 때도 수동 입력을 적용한다.
         for heater_entry in self.vapor_heater_entries.values():
             heater_entry.bind("<Return>", self.commit_vapor_heater_entry, add="+")
             heater_entry.bind("<FocusOut>", self.commit_vapor_heater_entry, add="+")
@@ -366,8 +385,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             "<KeyRelease>",
             self.restart_vapor_measurement_schedule,
         )
-        # Do not interrupt partial numeric typing (for example "0.").  Enforce
-        # the minimum only when the user commits the field or leaves it.
+        # 입력 중인 숫자(예: "0.")를 방해하지 않는다. 최소값 제한은
+        # 입력을 확정하거나 칸을 벗어날 때만 적용한다.
         for event in ("<Return>", "<FocusOut>"):
             self.vapor_interval_entry.bind(
                 event, self.normalize_vapor_interval_entry, add="+",
@@ -425,7 +444,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._plc_connect_poll_job: str | None = None
         self._plc_open_future: Future | None = None
         self._plc_open_poll_job: str | None = None
-        # Failed startup never retries: show one error, then let the user close X.
+        # 시작 실패는 재시도하지 않는다. 오류를 한 번 보여주고 사용자가 X로 닫게 한다.
         self._plc_connection_failed = False
         self._plc_connection_error_shown = False
         self._plc_ever_connected = False
@@ -438,7 +457,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._acm_transmittance_percent = 0.0
         self._saved_turbulence_patterns = {}  # 성공적으로 저장/로드한 온도·선택만 보관
         self._turbulence_status_received = False
-        # READY uses live feedback; only firing STATIC holds the last reading.
+        # READY는 실시간 피드백을 쓰고, 발사 중 STATIC만 마지막 측정값을 유지한다.
         self._oce_aerosol_supply_state = 0x00
         self._oce_aerosol_held_percent: int | None = None
         self._oce_pid_target_percent: float | None = None
@@ -449,8 +468,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._oce_vapor_resume_after_static = False
         self._oce_vapor_static_hold = False
         self._oce_vapor_static_snapshot = None
-        # OCE STOP is sent repeatedly at 30 Hz: command FOG/FAN OFF once per
-        # transition (retry only after a failed PLC write).
+        # OCE STOP은 30Hz로 반복 수신된다. FOG/FAN OFF는 상태 전환 때 한 번만 명령하고
+        # (PLC 쓰기 실패 시에만 재시도).
         self._oce_vapor_stop_applied = False
         self._oce_vapor_stop_retry_at = 0.0
         self._oce_vapor_pid_retry_at = 0.0
@@ -475,7 +494,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._vapor_saved_reference_values = {}
         self.vapor_control = None
         self._vapor_auto_enabled = False
-        # Worker-thread PLC guards read this Event, not Tk widget state.
+        # 작업 스레드의 PLC 가드는 Tk 위젯 상태가 아니라 이 Event를 읽는다.
         self._vapor_auto_armed = threading.Event()
         self._vapor_auto_job = None
         self._vapor_auto_generation = 0
@@ -489,8 +508,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._vapor_auto_pending_generation = None
         self._vapor_auto_laser = None
         self._vapor_auto_active_outputs = None
-        # Target 100% is a FAN-only purge: every FOG is physically OFF,
-        # but the feedback session and live PM101 monitoring stay active.
+        # 목표 100%는 FAN만 돌리는 퍼지 모드: 모든 FOG는 실제로 OFF지만
+        # 피드백 세션과 PM101 실시간 감시는 계속 유지된다.
         self._vapor_auto_clear_for_100 = False
         self._vapor_auto_clear_pending = False
         # 화면 전용 Start / Dry 작업 식별자. 지연된 콜백의 재시작을 막는다.
@@ -527,7 +546,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.basic_fan_states = {key: False for key in BASIC_FAN_KEYS}
         self.fan_rpm_labels: dict[tuple[int, bool, int], tk.Label] = {}
         self.valve_buttons: dict[tuple[int, str], GradientButton] = {}
-        # Only write each *new* serial sample to PLC once (100ms polling).
+        # 새 시리얼 샘플만 PLC에 한 번씩 쓴다(100ms 폴링).
         self._pm101_plc_written_at: dict[str, float] = {}
         self._last_plc_values: dict[str, object] = {
             "heater1_current": 0.0,
@@ -568,10 +587,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.vapor_visible_lasers = set(VAPOR_LASER_DEVICES)
         self._vapor_recording_paused = True
         self._vapor_recording_generation = 0
-        # Recording stays in RAM until the user explicitly presses the Save button.
-        # Do not create automatic CSV files or discard samples older than 30 minutes.
+        # 기록은 사용자가 [저장] 버튼을 누를 때까지 RAM에만 둔다.
+        # CSV 자동 생성이나 30분 이상 지난 샘플 삭제는 하지 않는다.
         self.vapor_history = VaporHistory()
-        self._vapor_analysis_capture = None  # One diagnostic CSV per Record Start/Stop.
+        self._vapor_analysis_capture = None  # 기록 시작/정지마다 진단 CSV 1개.
         self._vapor_follow_latest = True
         self._vapor_view_start = 0.0
         self._vapor_old_view_redraw_at = 0.0
@@ -607,8 +626,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         ):
             return
 
-        # Do not start the heartbeat before the first successful PLC Open.
-        # Otherwise it retries COM connections even after the probe fails.
+        # 첫 PLC Open이 성공하기 전에는 하트비트를 시작하지 않는다.
+        # 그렇지 않으면 연결 확인이 실패한 뒤에도 COM 연결을 계속 재시도한다.
         self.pbit = 1
         self.set_pbit_result(None)
         # PBIT 시작과 함께 CBIT를 중지하고, 완료/실패 후에는 재개한다.
@@ -640,12 +659,12 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             probe.connect()
             if not self.check_plc_communication(probe):
                 raise PLCError("PLC 초기 통신검사에 실패했습니다.")
-            # Wait only for the startup COM-open handshake (no *IDN?, *TST?,
-            # or wavelength writes here). Missing COM is handled as a BIT FAIL.
+            # 시작 시 COM 포트 열림만 기다린다(*IDN?, *TST?, 파장 쓰기 없음).
+            # COM 포트가 없으면 BIT 불량으로 처리한다.
             pm_manager = getattr(self, "pm101_manager", None)
             if pm_manager is not None:
                 pm_manager.wait_for_connections()
-            # PBIT sends *TST?; neither PBIT nor IBIT changes the wavelength.
+            # PBIT는 *TST?를 보낸다. PBIT와 IBIT 모두 파장은 바꾸지 않는다.
             checker = PlcChecker(probe)
             result = checker.run_pbit()
             self._initial_pbit_raw = dict(checker._pbit_raw)
@@ -682,8 +701,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             )
             return
 
-        # Startup PBIT used a separate PLC controller; show its last
-        # successful meter ON commands before the main PLC connection starts.
+        # 시작 PBIT는 별도 PLC 컨트롤러를 썼으므로, 메인 PLC 연결 전에
+        # 마지막으로 성공한 미터 ON 명령 상태를 화면에 보여준다.
         self.sync_pm101_power_buttons()
         if not connected:
             self._report_plc_connection_failure(error_message)
@@ -736,8 +755,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._plc_ever_connected = True
         self.update_ui_pbit(True)
         print(f"PLC 연결 성공, PBIT={self.pbit}")
-        # PBIT has finished, but the first CBIT check uses fresh status-worker
-        # samples, not PBIT values. Start the status reader BEFORE OCE TX.
+        # PBIT는 끝났지만 첫 CBIT 점검은 PBIT 값이 아니라 상태 작업 스레드의 새 샘플을 쓴다.
+        # OCE 송신 전에 상태 읽기 스레드를 먼저 시작한다.
         self.start_status_polling()
         if self._oce_comm_allowed():
             self.wait_for_initial_cbit()
@@ -747,7 +766,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             print("[OCE] 수동 모드: 중앙제어 선택 전까지 UDP 서버 시작 보류")
 
     def _report_plc_connection_failure(self, message: str) -> None:
-        """Report initial connection failure once. Never reconnect or auto-exit."""
+        """초기 연결 실패를 한 번만 보고한다. 재연결이나 자동 종료는 하지 않는다."""
         self._plc_connection_failed = True
         self.pbit = 1
         self.set_pbit_result(False)
@@ -825,7 +844,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         if self._acm_thread is not None and self._acm_thread.is_alive():
             print("[OCE] 수동 모드: ACM-OCE UDP 송수신 종료 요청")
         # 이미 수신된 명령이 수동 전환 직후에 실행되지 않도록 큐를 비운다.
-        # Forget stale 30Hz UI states and prior mode transition signatures.
+        # 오래된 30Hz UI 상태와 이전 모드 전환 서명을 버린다.
         if hasattr(self._acm_command_queue, "clear"):
             self._acm_command_queue.clear()
         else:
@@ -836,11 +855,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                     break
 
     def wait_for_initial_cbit(self) -> None:
-        """Start OCE only after the first independent CBIT and heartbeat verdict.
+        """첫 독립 CBIT 결과와 하트비트 판정이 나온 뒤에만 OCE 통신을 시작한다.
 
-        Keep Tk responsive while the PLC status/heartbeat workers initialize.
-        Do not borrow PBIT results or assume a missing CBIT sample is Good.
-        A real heartbeat failure is allowed through as a failure, not hidden.
+        PLC 상태/하트비트 스레드가 초기화되는 동안 Tk 화면은 계속 반응하게 둔다.
+        PBIT 결과를 빌려 쓰거나, CBIT 샘플이 없는 것을 정상으로 가정하지 않는다.
+        실제 하트비트 실패는 숨기지 않고 실패로 넘긴다.
         """
         self._acm_start_poll_job = None
         if (not self.running or getattr(self, "_closing", False)
@@ -857,8 +876,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         measured_at = snapshot[1]
         heartbeat = getattr(self, "_plc_heartbeat", None)
         heartbeat_state = heartbeat.snapshot().state if heartbeat is not None else "ok"
-        # The first status packet must include actual sensor reads and a
-        # resolved M100/M200 verdict. 'starting' is not a communications FAIL.
+        # 첫 상태 패킷에는 실제 센서 값과 확정된 M100/M200 판정이 있어야 한다.
+        # 'starting'(시작 중)은 통신 불량이 아니다.
         ready = (measured_at is not None
                  and getattr(self, "_turbulence_status_received", False)
                  and heartbeat_state != "starting")
@@ -940,9 +959,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         latest_cmd = None
         emergency_seen = False
         transitions = []
-        # Bounded drain: never spend an unlimited time servicing the UI queue.
-        # Repeated 30Hz state packets collapse in CoalescingOCEQueue; important
-        # state transitions remain FIFO and are handled in original order.
+        # 처리 상한: UI 큐 처리에 시간을 무제한으로 쓰지 않는다.
+        # 반복되는 30Hz 상태 패킷은 CoalescingOCEQueue에서 합쳐지고, 중요한
+        # 상태 전환은 FIFO로 남아 원래 순서대로 처리된다.
         for _ in range(24):
             try:
                 incoming = self._acm_command_queue.get_nowait()
@@ -954,7 +973,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             if incoming.get("powerdown_active", False):
                 self.apply_oce_powerdown_standby(incoming)
             if incoming.get("ibit_requested", False):
-                # Even a one-packet IBIT request must force standby.
+                # IBIT 요청 패킷이 하나뿐이어도 반드시 대기 상태로 전환한다.
                 self.apply_oce_ibit_standby(incoming)
             if latest_cmd is not None and latest_cmd.get("_oce_discrete_transition"):
                 transitions.append(latest_cmd)
@@ -978,7 +997,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             )
 
     def update_emergency_popup(self, cmd) -> None:
-        """Keep one popup per successful M101=1 event, even after mode exit."""
+        """M101=1 쓰기 성공 이벤트마다 비상정지 팝업을 하나씩 유지한다(모드를 벗어나도 유지)."""
         generation = int(cmd["emergency_popup_generation"])
         if generation < self._emergency_popup_generation:
             return
@@ -996,7 +1015,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 not self._emergency_stop_pending and not self._emergency_release_busy)
 
     def show_emergency_popup(self) -> None:
-        """Approved navy/blue design with a blank navy band at the top."""
+        """비상정지 팝업을 띄운다(승인된 남색/파란색 디자인, 위쪽에 빈 남색 띠)."""
         if self._closing:
             return
         popup = self._emergency_popup
@@ -1051,6 +1070,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         popup.focus_set()
 
     def release_emergency_popup(self) -> None:
+        """비상정지 팝업의 [해제] 버튼: 별도 스레드에서 M101 해제를 쓴다."""
         if self._emergency_stop_pending or self._emergency_release_busy or self._closing:
             return
         self._emergency_release_busy = True
@@ -1060,7 +1080,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                          name="PLC-Emergency-Release", daemon=True).start()
 
     def write_emergency_release(self, generation) -> None:
-        """Worker only writes/queues; all Tk calls stay on the UI thread."""
+        """작업 스레드는 쓰기와 결과 큐잉만 한다. Tk 호출은 모두 UI 스레드에서 한다."""
         error = None
         try:
             self.plc_controller._emergency_release_handler(generation)
@@ -1069,6 +1089,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._emergency_release_results.put((generation, error))
 
     def finish_emergency_release(self, generation, error) -> None:
+        """M101 해제 결과를 팝업에 반영한다(실패 시 오류 표시)."""
         if generation != self._emergency_popup_generation:
             return
         self._emergency_release_busy = False
@@ -1090,7 +1111,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             return
         if cmd.get("emergency_stop_active", False):
             self.apply_oce_emergency_stop()
-            # Mode 0x04 exit with unchanged START must not restart equipment.
+            # 모드 0x04를 벗어날 때 START가 그대로여도 장비를 다시 시작하면 안 된다.
             self._last_oce_turbulence_cmd = int(cmd["turbulence_cmd"])
             return
         if cmd.get("ibit_requested", False):
@@ -1105,9 +1126,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             # OCE 파장 변경은 그래프 체크박스 표시 여부를 바꾸지 않는다.
             self.selected_vapor_laser = laser_name
             self.sync_vapor_laser_display()
-        # Reflect SICD optical ON when DYNAMIC starts, and laser OFF when
-        # firing or STOP arrives. Meter power stays ON for BIT/CBIT;
-        # reflecting accepted PLC writes must never re-issue them.
+        # SICD 광학 ON은 DYNAMIC 시작 때, 레이저 OFF는 발사나 STOP 수신 때 화면에 반영한다.
+        # 미터 전원은 BIT/CBIT를 위해 켜 둔다.
+        # 이미 성공한 PLC 쓰기를 화면에 반영할 뿐, 다시 쓰지 않는다.
         captions = {"laser589": "레이저 589", "laser1064": "레이저 1064",
                     "powermeter589": "파워미터 589", "powermeter1064": "파워미터 1064"}
         for name, enabled in cmd.get("aerosol_output_states", {}).items():
@@ -1124,7 +1145,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             if aerosol_status == 0x03 else None
         )
         if self._oce_aerosol_held_percent is not None:
-            # Only firing STATIC freezes the selected channel's reading.
+            # 발사 중 STATIC일 때만 선택 채널의 측정값을 고정한다.
             # 파장 변경 직후에는 과거 대표 별칭에 쓰지 않도록 딕셔너리 우선.
             self._acm_transmittance_percent = self._oce_aerosol_held_percent
             current_box = getattr(self, "vapor_transmittance_current_boxes", {}).get(laser_name)
@@ -1133,14 +1154,14 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             if current_box is not None:
                 current_box.set_value(self._oce_aerosol_held_percent)
         transmittance = int(cmd["transmittance_cmd"])
-        # A held transmittance never represents live PID feedback.
-        # External firing reports STATIC; legacy pending-state packets with a
-        # held value are also stopped conservatively rather than restarting.
+        # 고정된 투과율은 실시간 PID 피드백이 아니다.
+        # 외부 발사는 STATIC을 보고한다. 고정값이 있는 예전 대기 상태 패킷도
+        # 재시작하지 않고 보수적으로 정지 처리한다.
         pid_status = (0x03 if aerosol_status == 0x01
                       and self._oce_aerosol_held_percent is not None
                       else aerosol_status)
         if laser_name is not None and 0 <= transmittance <= 100:
-            # READY continues to accept new OCE targets; STATIC holds its last target.
+            # READY는 새 OCE 목표를 계속 받고, STATIC은 마지막 목표를 유지한다.
             if pid_status != 0x03:
                 entry = self.vapor_transmittance_entries[laser_name]
                 if entry.get_value() != transmittance:
@@ -1203,6 +1224,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             ready.set()
 
     def apply_oce_emergency_stop(self) -> None:
+        """OCE 비상정지 수신 시 UI 처리: 수증기 시작/퍼지 취소, 튜닝·자동제어 중지, 순환 예약 취소.
+
+        M101 쓰기는 acm_side의 전용 작업이 담당한다.
+        """
         self._cancel_vapor_start_and_purge()
         self._oce_vapor_applied_request = None
         self._oce_vapor_resume_after_static = False
@@ -1236,6 +1261,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.update_operation_indicators()
 
     def apply_oce_powerdown_standby(self, cmd) -> None:
+        """OCE 종료준비(PowerDown) 수신 시 UI를 대기 상태로 만든다(세대 번호당 한 번)."""
         generation = int(cmd.get("powerdown_generation", 0))
         if generation <= self._powerdown_ui_generation:
             return
@@ -1275,22 +1301,20 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.update_operation_indicators()
 
     def apply_confirmed_emergency_output_ui(self, generation: int) -> None:
-        """M201=1: show stopped output states, preserving DAT-backed FAN selections.
+        """M201=1 확인 후 출력 버튼을 정지 상태로 표시한다. DAT에 저장된 FAN 선택은 유지한다.
 
-        The PLC owns physical emergency shutoff. Turbulence FAN buttons mean
-        operator-selected settings (not running status), so they remain as
-        selected; other physical output buttons are shown OFF on confirmation.
-        No PLC writes or DAT edits are performed here.
+        실제 비상 차단은 PLC가 한다. 난류 FAN 버튼은 운전 상태가 아니라 운전자 선택 설정이므로
+        그대로 두고, 나머지 실제 출력 버튼만 OFF로 표시한다. PLC 쓰기나 DAT 수정은 하지 않는다.
         """
         generation = int(generation)
         if generation <= 0 or generation <= getattr(self, "_emergency_ui_off_generation", 0):
             return
         self._emergency_ui_off_generation = generation
-        # M201 is a verified physical emergency OFF, overriding old command
-        # pulses still cached from PBIT, IBIT, UI, or SICD.
+        # M201은 확인된 실제 비상 OFF이므로, PBIT·IBIT·UI·SICD에서 남은
+        # 예전 명령 펄스 캐시보다 우선한다.
         confirm_pm101_power_off()
 
-        # Aerosol module: FOG/FAN, lasers, power meters, and heating wires.
+        # 수증기 모듈: FOG/FAN, 레이저, 파워미터, 열선.
         names = {
             **{f"humidifier{n}": f"Fog {n}" for n in (1, 2, 3)},
             **{f"dehumidifier{n}": f"Fan {n}" for n in (1, 2, 3)},
@@ -1307,11 +1331,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             button.set_state(False)
             button.set_text(f"{label} OFF")
 
-        # Turbulence FAN buttons are the DAT-backed *selected* ON/OFF states,
-        # not live motor-running indicators. PLC emergency stop cuts physical
-        # outputs; do not erase or falsely turn off operator selections here.
-        # Restore base selections after any temporary circulation/cooling stage
-        # so the screen matches the values loaded from/saved into DAT.
+        # 난류 FAN 버튼은 DAT에 저장된 *선택* ON/OFF 상태이지 실제 모터 운전
+        # 표시가 아니다. 실제 출력은 PLC 비상정지가 끊으므로, 여기서 운전자 선택을
+        # 지우거나 거짓으로 OFF 표시하지 않는다.
+        # 임시 순환/냉각 단계 뒤에는 기본 선택으로 되돌려, 화면이
+        # DAT에서 읽거나 저장한 값과 같게 한다.
         saved_fans = getattr(self, "basic_fan_states", {})
         for (system, is_heater, fan_no), button in getattr(self, "fan_buttons", {}).items():
             key = (system, is_heater, fan_no)
@@ -1319,7 +1343,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             button.set_state(selected)
             button.set_text(fan_button_text(system, fan_no, is_heater, selected))
 
-        # Turbulence inlet/outlet valves also belong to the emergency OFF list.
+        # 난류 입구/출구 밸브도 비상 OFF 목록에 포함된다.
         for (valve_no, direction), button in getattr(self, "valve_buttons", {}).items():
             button.set_state(False)
             button.set_text(valve_button_text(valve_no, direction, False))
@@ -1334,22 +1358,22 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 button.set_state(False)
                 button.set_text("냉각수 순환 OFF")
 
-        # M201 confirms the emergency stop sequence, and operating indicators
-        # should not continue showing stale heater/chiller RUN states until
-        # the next PLC status scan. Regular polling subsequently overwrites.
+        # M201이 비상정지 완료를 확인했으므로, 다음 PLC 상태 읽기 전까지
+        # 운전 표시등이 예전 히터/칠러 RUN 상태를 계속 보여주면 안 된다.
+        # 이후 정기 폴링이 실제 값으로 덮어쓴다.
         cached = getattr(self, "_last_plc_values", None)
         if isinstance(cached, dict):
             for name in ("heater1_running", "heater2_running", "chiller_running"):
                 cached[name] = False
         if hasattr(self, "_cooling_previous_airflows"):
-            # Do not leave the old cooling job's cached airflow as a false
-            # "cooling mode active" state after an emergency stop.
+            # 비상정지 후 예전 냉각 작업의 풍량 캐시 때문에
+            # "냉각모드 동작 중"으로 잘못 보이지 않게 한다.
             self._cooling_previous_airflows = None
         self.update_operation_indicators()
         print(f"[비상정지 UI] M201=1 확인: 출력 OFF 표시 동기화, 난류 FAN DAT 선택상태 유지 (세대={generation})")
 
     def _sync_vapor_control_buttons(self, *, locked: bool | None = None) -> None:
-        """Lock the opposite channel while PID runs; lock both in STATIC."""
+        """PID 운전 중에는 반대 채널 버튼을 잠그고, STATIC에서는 둘 다 잠근다."""
         if locked is None:
             locked = bool(getattr(self, "_oce_vapor_static_hold", False))
         buttons = getattr(self, "vapor_auto_buttons", {})
@@ -1362,11 +1386,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             button.set_enabled(not locked and (not active or enabled))
 
     def _set_oce_vapor_mode_indicator(self, status: int) -> None:
-        """Only firing STATIC locks both controls; READY remains adjustable."""
+        """발사 중 STATIC만 두 제어를 잠근다. READY는 조절 가능하다."""
         self._sync_vapor_control_buttons(locked=status == 0x03)
 
     def _release_oce_vapor_static_hold(self) -> None:
-        """Leave FOG/FAN setpoints as they were; merely unlock their controls."""
+        """FOG/FAN 설정값은 그대로 두고 조작 잠금만 푼다."""
         if not getattr(self, "_oce_vapor_static_hold", False):
             return
         self._oce_vapor_static_hold = False
@@ -1378,20 +1402,20 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             button = self.vapor_buttons[name]
             button._show_on_color_when_disabled = False
             button.set_enabled(True)
-        # Measuring lasers are again UI-operated when firing ends.
+        # 발사가 끝나면 측정 레이저는 다시 UI로 조작한다.
         for name in ("laser589", "laser1064", "powermeter589", "powermeter1064"):
             self.vapor_buttons[name].set_enabled(True)
         self._set_oce_vapor_mode_indicator(0x00)
         print("[OCE 수증기] FOG/FAN 출력 고정 해제")
 
     def _hold_oce_vapor_static(self, status: int) -> None:
-        """Stop queued PID writes and preserve the latest FOG/FAN values and ON states."""
+        """큐의 PID 쓰기를 멈추고 최신 FOG/FAN 값과 ON 상태를 유지한다(외부 발사 STATIC)."""
         if getattr(self, "_oce_vapor_static_hold", False):
-            # READY -> STATIC (or STATIC -> READY) may arrive without a new
-            # FOG/FAN snapshot, but the operator must see the new mode.
+            # READY -> STATIC(또는 반대) 전환은 새 FOG/FAN 스냅샷 없이 올 수 있지만,
+            # 운전자는 새 모드를 볼 수 있어야 한다.
             self._set_oce_vapor_mode_indicator(status)
             return
-        # Reflect successfully finished async PLC writes before capturing.
+        # 캡처 전에 완료된 비동기 PLC 쓰기 결과를 먼저 반영한다.
         for future, entry_value in zip(
                 getattr(self, "_vapor_auto_pending", []),
                 getattr(self, "_vapor_auto_pending_values", []) or []):
@@ -1414,11 +1438,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                    for name in (*[f"humidifier{no}" for no in (1, 2, 3)],
                                 *[f"dehumidifier{no}" for no in (1, 2, 3)])},
         }
-        # Entering laser operation must not drop the already enabled FOG/FAN.
-        # Reassert only previously-ON devices, once on the transition; never
-        # turn an OFF device ON. Clear their stale opposing OFF command first.
-        # Safety/diagnostic inhibits take precedence: do not issue ON commands
-        # if the PLC is unavailable or an emergency/IBIT is active.
+        # 레이저 운전 진입 시 이미 켜져 있던 FOG/FAN을 끄면 안 된다.
+        # 전환 시 한 번, 이전에 ON이던 장치만 다시 ON 명령하며, OFF 장치를
+        # 켜지는 않는다. 먼저 남아 있는 반대쪽 OFF 명령을 지운다.
+        # 안전/진단 금지가 우선: PLC를 쓸 수 없거나 비상정지/IBIT 중이면
+        # ON 명령을 보내지 않는다.
         if self._vapor_control_ready():
             failed = []
             for name, was_on in snapshot["on"].items():
@@ -1430,8 +1454,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             print("[OCE 수증기] PLC/안전 인터록 미준비: ON 재확인 생략")
         self._oce_vapor_static_snapshot = snapshot
         self._oce_vapor_static_hold = True
-        # External firing inhibits measuring LASERS; keep meter UI controls
-        # available for BIT/CBIT (and explicit operator power commands).
+        # 외부 발사는 측정 레이저만 막는다. 미터 UI 조작은 BIT/CBIT(와
+        # 운전자의 명시적 전원 명령)를 위해 사용 가능하게 둔다.
         for name in ("laser589", "laser1064"):
             self.vapor_buttons[name].set_enabled(False)
         for entry in (*self.vapor_fog_current_boxes.values(), self.vapor_fan_speed_entry):
@@ -1440,9 +1464,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             button = self.vapor_buttons[name]
             title = "Fog" if name.startswith("humidifier") else "Fan"
             number = name[-1]
-            # Grey disabled buttons looked OFF even when they were physically
-            # ON. Keep the exact last state/caption/active color, but reject
-            # clicks during the held-output mode.
+            # 회색 비활성 버튼은 실제로 ON이어도 OFF처럼 보였다.
+            # 마지막 상태/문구/강조색을 그대로 유지하되, 출력 유지 모드에서는
+            # 클릭을 거부한다.
             button._show_on_color_when_disabled = True
             button.set_state(was_on)
             button.set_text(f"{title} {number} {state_text(was_on)}")
@@ -1453,6 +1477,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
 
     def _sync_oce_vapor_pid(self, status: int, laser: str | None,
                             transmittance: int) -> None:
+        """OCE 에어로졸 상태(0 정지, 1 DYNAMIC, 2 READY, 3 STATIC)에 맞춰 투과율 PID를 시작·유지·정지한다."""
         if status == 0x03:
             self._oce_vapor_stop_applied = False
             self._hold_oce_vapor_static(status)
@@ -1534,6 +1559,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             self._stop_vapor_pid_and_outputs()
 
     def start_oce_turbulence(self) -> None:
+        """OCE 난류 START: UI에서 선택된 시스템만 시작하고 해당 히터/쿨러 FAN을 순환모드로 만든다.
+
+        히터 튜닝 중이면 보류한다.
+        """
         if getattr(self, "_heater_tune_active", False):
             print("OCE 난류 START 보류: 히터 튜닝 진행 중")
             return
@@ -1588,6 +1617,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 return
 
     def stop_oce_turbulence(self) -> None:
+        """OCE 난류 STOP: 실제 출력은 정지하되 다음 START용 시스템 선택은 유지한다.
+
+        히터 튜닝 중이면 튜닝을 정지한다.
+        """
         if getattr(self, "_heater_tune_active", False):
             self._heater_tune_stop(reason="OCE 난류 STOP")
             return
@@ -1680,15 +1713,15 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         )
 
     def get_acm_cbit_sensor_state(self) -> dict[str, int]:
-        """Read-only, 1 Hz CBIT sensor results; no Tk access or PLC I/O."""
+        """1초 주기 CBIT 센서 결과(읽기 전용). Tk 접근이나 PLC 입출력 없음."""
         values, measured_at = self._cbit_sensor_snapshot
         if measured_at is None:
             return {key: 0 for key in CBIT_SENSOR_KEYS}
         age = time.monotonic() - measured_at
         status = dict(values)
-        # A heartbeat / UI-status hiccup is not proof that the thermometer
-        # itself failed. Retain the last verified raw temperature result for
-        # at most 10 seconds. Persistent status loss still reports FAIL.
+        # 하트비트나 UI 상태 읽기가 잠깐 끊겼다고 온도계 자체가 고장 난 것은 아니다.
+        # 마지막으로 확인된 원시 온도 결과를 최대 10초 동안
+        # 유지한다. 상태 읽기가 계속 안 되면 결국 FAIL을 보고한다.
         if age > CBIT_TEMPERATURE_MAX_SAMPLE_AGE_SEC:
             status["turbulence_chamber_temp_sensor_ok"] = 0
             status["aerosol_temp_sensor_ok"] = 0
@@ -1735,6 +1768,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return True
 
     def _load_indicator_images(self, app_directory: Path) -> None:
+        """image 폴더의 표시등·메뉴 아이콘 이미지를 읽는다."""
         self.green_indicator_image = tk.PhotoImage(file=app_directory / "image" / "GreenCircle.png")
         self.orange_indicator_image = tk.PhotoImage(file=app_directory / "image" / "OrangeCircle.png")
         self.check_indicator_image = tk.PhotoImage(
@@ -1781,6 +1815,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
 
     @staticmethod
     def iter_descendants(parent: tk.Misc) -> Iterator[tk.Misc]:
+        """위젯의 모든 하위 위젯을 재귀적으로 돌려준다."""
         for child in parent.winfo_children():
             yield child
             yield from EquipmentUI.iter_descendants(child)
@@ -1813,7 +1848,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._vapor_dirty_entries.add(entry)
         entry.set_value(value)
         if entry is getattr(self, "vapor_interval_entry", None):
-            # The touch keypad bypasses keyboard validation and FocusOut.
+            # 터치 키패드는 키보드 입력 검사와 FocusOut을 거치지 않는다.
             self.normalize_vapor_interval_entry()
             return
         if entry is self.textboxes.get("system1_heating_set"):
@@ -1848,6 +1883,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                     break
 
     def update_clock(self) -> None:
+        """모든 화면의 시계를 1초마다 갱신한다."""
         now = datetime.now().strftime("%Y/%m/%d %H:%M:%S")
         for label in self.clock_labels:
             label.configure(text=now)
@@ -1877,11 +1913,13 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.sync_control_mode_overlay()
 
     def _guard_manual_input(self, _event=None):
+        """중앙제어 모드에서는 수동 입력을 막는다."""
         if self.control_mode == "central":
             return "break"
         return None
 
     def set_control_mode(self, mode: str) -> None:
+        """제어 모드를 'manual'(수동) 또는 'central'(중앙제어)로 바꾼다. 중앙제어로 가면 수동 수증기 운전을 정리한다."""
         if mode not in ("manual", "central"):
             raise ValueError(f"Unknown control mode: {mode}")
         if self.control_mode == mode:
@@ -1915,6 +1953,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             self._central_last_foreground = None
 
     def _on_control_window_event(self, event) -> None:
+        """창 이동/크기 변경 시 중앙제어 오버레이 위치 갱신을 예약한다."""
         if event.widget is not self or not self.running:
             return
         if self.control_mode != "central":
@@ -1923,6 +1962,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             self._central_overlay_job = self.after(30, self._refresh_control_overlay)
 
     def _refresh_control_overlay(self) -> None:
+        """중앙제어 오버레이를 다시 맞춘다."""
         self._central_overlay_job = None
         if self.running:
             self.sync_control_mode_overlay()
@@ -1953,6 +1993,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         )
 
     def _set_overlay_region(self, width, height, button_rects) -> None:
+        """(Windows) 오버레이 창에서 모드 버튼 영역만 구멍을 뚫어 클릭이 통과하게 한다."""
         if sys.platform != "win32":
             return
         import ctypes
@@ -1975,7 +2016,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 if not hole:
                     raise OSError("모드 버튼 통과 영역 생성 실패")
                 try:
-                    if not gdi32.CombineRgn(region, region, hole, 4):  # RGN_DIFF
+                    if not gdi32.CombineRgn(region, region, hole, 4):  # RGN_DIFF(영역 빼기)
                         raise OSError("모드 버튼 통과 영역 설정 실패")
                 finally:
                     gdi32.DeleteObject(hole)
@@ -1988,6 +2029,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 gdi32.DeleteObject(region)
 
     def _overlay_pointer_press(self, event):
+        """오버레이 클릭 처리: 모드 버튼 위치면 모드를 바꾸고, 그 외 클릭은 막는다."""
         # 비-Windows 환경 또는 네이티브 영역 설정 실패 시에도 두 모드 버튼만 허용한다.
         for mode, x, y, width, height in self._overlay_button_rects():
             if x <= event.x < x + width and y <= event.y < y + height:
@@ -1996,6 +2038,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return "break"
 
     def _raise_control_overlay(self) -> None:
+        """중앙제어 오버레이를 메인 창 위로 올린다."""
         overlay = self._central_overlay
         if overlay is None or overlay.state() != "normal":
             return
@@ -2008,7 +2051,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 ctypes.c_int, ctypes.c_int, wintypes.UINT,
             )
             user32.SetWindowPos.restype = wintypes.BOOL
-            # HWND_TOP, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE.
+            # HWND_TOP, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE (크기·위치 유지, 활성화 안 함).
             # 포커스를 빼앗거나 다른 프로그램 위에 항상 표시하지 않는다.
             if not user32.SetWindowPos(self._native_window_handle(overlay), 0, 0, 0, 0, 0, 0x0013):
                 overlay.lift(self)
@@ -2038,6 +2081,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return False
 
     def _watch_control_overlay(self) -> None:
+        """중앙제어 중 오버레이가 계속 메인 창 위에 있도록 주기적으로 확인한다."""
         self._central_overlay_watch_job = None
         if not self.running or self.control_mode != "central":
             return
@@ -2118,20 +2162,22 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         if was_hidden:
             self._raise_control_overlay()
 
-    # Independent 1/2 heater PID settings are saved as UTF-8 CSV-style DAT.
+    # 히터 1/2의 독립 PID 설정은 UTF-8 CSV 형식으로 저장한다.
     @staticmethod
     def _empty_heater_pid_settings() -> dict[str, dict[str, dict[str, str]]]:
-        # Default tuning values per heater, independently editable per zone.
+        """모든 구간에 기본 PID 값을 채운 히터 PID 설정 사전을 만든다."""
+        # 히터별 기본 튜닝값. 구간마다 따로 수정할 수 있다.
         initial = {1: {"P": "109.2", "I": "114", "D": "19"},
                    2: {"P": "102.6", "I": "100", "D": "17"}}
         return {str(heater): {key: dict(initial[heater]) for key in ZONE_KEYS}
                 for heater in SYSTEMS}
 
     def _initialize_heater_pid_storage(self, folder: Path) -> None:
+        """히터 PID 설정 파일을 읽는다(없으면 기본값, 예전 JSON이 있으면 1회 가져오기)."""
         self.heater_pid_file_path = folder / TURBULENCE_NAME
         try:
             self.heater_pid_settings = read_pid_dat(self.heater_pid_file_path, SYSTEMS, ZONE_KEYS)
-            # One-time import for older UI builds; all new writes use DAT only.
+            # 예전 UI 버전용 1회 가져오기. 새로 쓰는 값은 모두 CSV에만 저장한다.
             legacy = folder / "heater_pid_settings.json"
             if not self.heater_pid_file_path.exists() and legacy.exists():
                 old = json.loads(legacy.read_text(encoding="utf-8"))["heaters"]
@@ -2156,6 +2202,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             self.heater_pid_settings = self._empty_heater_pid_settings()
 
     def save_heater_pid_settings(self) -> bool:
+        """히터 튜닝 화면의 PID 입력값을 검사하고 파일에 저장한다. 잘못된 값이 있으면 False."""
         entries = getattr(self, "heater_pid_entries", {})
         if not entries:
             return True
@@ -2174,12 +2221,14 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return True
 
     def start_heater_pid_tuning(self) -> None:
+        """히터 튜닝 시작 버튼."""
         self._heater_tune_start()
 
     def stop_heater_pid_tuning(self) -> None:
+        """히터 튜닝 정지 버튼. 이 프로그램이 시작하지 않은 튜닝도 STOP(M1815/M1835)을 보낼 수 있다."""
         if not self._heater_tune_active and not self._heater_tune_wrote_run:
-            # Explicit STOP remains available after a UI restart, even when
-            # this process did not initiate the current physical tuning run.
+            # UI를 다시 시작한 뒤처럼 이 프로그램이 시작하지 않은 실제 튜닝 운전도
+            # 명시적 STOP은 보낼 수 있게 한다.
             if self.plc_controller.is_connected:
                 self.plc_controller.submit(
                     "execute_write_sequence", (("M1815", 1), ("M1835", 1)))
@@ -2187,6 +2236,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._heater_tune_stop(reason="사용자 튜닝 중지")
 
     def show_page(self, name: str) -> None:
+        """화면(페이지)을 전환한다. 히터 튜닝 화면을 떠날 때 PID 값이 잘못됐으면 이동하지 않는다."""
         previous_page = self.current_page
         if (previous_page == "heater_tuning" and name != "heater_tuning"
                 and not self.save_heater_pid_settings()):
@@ -2251,8 +2301,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             return
         if self._vapor_reference_save_job is not None:
             self.after_cancel(self._vapor_reference_save_job)
-        # Keyboard autosave may use the background file worker. Explicit
-        # screen-leave/START saves remain synchronous to preserve ordering.
+        # 키보드 자동 저장은 백그라운드 파일 작업을 쓸 수 있다. 화면 이탈/START 때의
+        # 명시적 저장은 순서를 지키기 위해 동기로 한다.
         self._vapor_reference_save_job = self.after(
             500, lambda: self.save_vapor_reference_settings(background=True))
 
@@ -2279,6 +2329,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return True
 
     def update_transmittance_reference(self, _event=None) -> None:
+        """목표 투과율 기준선과 제어 정보 표시를 갱신한다."""
         self.draw_transmittance_reference()
         if hasattr(self, "vapor_control_info_label"):
             self.refresh_vapor_control_info()
@@ -2319,6 +2370,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.draw_transmittance_data()
 
     def sync_vapor_laser_display(self) -> None:
+        """그래프에 표시할 레이저 체크 표시와 선택 레이저용 입력/표시칸 연결을 맞춘다."""
         for laser_name, label in self.vapor_laser_check_labels.items():
             label.configure(image=self.check_indicator_image
                             if laser_name in self.vapor_visible_lasers
@@ -2506,6 +2558,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             self.refresh_vapor_control_info()
 
     def _load_vapor_initial_duty(self, target: float) -> float:
+        """목표 투과율에 맞는 FOG2 초기 듀티를 수증기 설정 CSV 표에서 보간해 돌려준다."""
         _, self.vapor_fog2_table = load_vapor(self.vapor_settings_file_path)
         return fog2_initial_duty(target, self.vapor_fog2_table)
 
@@ -2558,6 +2611,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
 ##### 수정 26.12.11 끝 ###
 
     def _cancel_vapor_start_and_purge(self) -> None:
+        """대기 중인 수증기 시작 시퀀스나 퍼지(건조) 운전을 취소한다."""
         if self._vapor_sequence_pending or self._vapor_dry_active:
             self._vapor_sequence_generation += 1
             self._vapor_sequence_pending = False
@@ -2690,6 +2744,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         button: GradientButton,
         *, state_separator: str = " ",
     ) -> None:
+        """수증기 장치(FOG/FAN/레이저/파워미터/열선) ON/OFF 버튼 처리. 퍼지·100% 모드·외부 발사 중에는 제한한다."""
         # 2분 퍼지 운전 중 FAN/FOG 수동 조작은 금지한다.
         if (getattr(self, "_vapor_dry_active", False)
                 and name.startswith(("humidifier", "dehumidifier"))):
@@ -2699,8 +2754,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 and name.startswith(("humidifier", "dehumidifier"))):
             button.set_state(not state)
             return
-        # In the 100%-transmittance FAN-only mode the operator must not
-        # re-enable a FOG using the individual ON button.
+        # 투과율 100% FAN 전용 모드에서는 운전자가 개별 ON 버튼으로
+        # FOG를 다시 켜면 안 된다.
         if (name.startswith("humidifier") and state
                 and getattr(self, "_vapor_auto_enabled", False)):
             try:
@@ -2712,10 +2767,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 button.set_text(f"{label}{state_separator}{state_text(False)}")
                 print("[투과율 100%] FOG 수동 ON 차단: FAN-only 운전 중")
                 return
-        # UI optical power is independent of the selected feedback channel.
-        # Both measurement lasers/meters may remain ON during either PID.
-        # External firing blocks measuring LASER ON only; PM101 remains
-        # available for BIT/CBIT and manual operator power commands.
+        # UI 광학 전원은 선택된 피드백 채널과 별개다.
+        # 어느 PID가 돌든 두 측정 레이저/미터가 모두 켜져 있을 수 있다.
+        # 외부 발사는 측정 레이저 ON만 막고, PM101은 BIT/CBIT와
+        # 운전자 수동 전원 명령을 위해 사용 가능하게 둔다.
         if (getattr(self, "_oce_vapor_static_hold", False)
                 and name in ("laser589", "laser1064")
                 and state):
@@ -2803,7 +2858,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
 
     # 수증기 투과율 자동제어: 시작 시 FOG/FAN ON, PID는 FOG 양만 제어 ---------
     def _vapor_control_ready(self) -> bool:
-        """Never modify PLC settings on stale/failed/diagnostic operation."""
+        """PLC 설정을 바꿔도 되는 상태인지 확인한다. 상태가 오래됐거나 실패·진단 중이면 False."""
         now = time.monotonic()
         plc = getattr(self, "plc_controller", None)
         if not (ENABLE_PLC and self.running and not getattr(self, "_closing", False)
@@ -2824,13 +2879,15 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return True
 
     def _vapor_auto_set_readonly(self, readonly: bool) -> None:
-        # FOG duties change automatically; FAN holds the operator-entered speed.
-        # Numeric keypad writes are independently guarded in apply_keypad_value.
+        """자동제어 중에는 FOG/FAN 입력칸을 읽기 전용으로 만든다."""
+        # FOG 듀티는 자동으로 바뀌고, FAN은 운전자가 입력한 속도를 유지한다.
+        # 숫자 키패드 쓰기는 apply_keypad_value에서 따로 막는다.
         state = "readonly" if readonly else "normal"
         for entry in (*self.vapor_fog_current_boxes.values(), self.vapor_fan_speed_entry):
             entry.configure(state=state, fg=UIConfig.WHITE if readonly else UIConfig.BLACK)
 
     def _set_vapor_auto_status(self, text: str = "") -> None:
+        """수증기 Start 버튼 표시와 제어 정보를 자동제어 상태에 맞춘다."""
         # 자동제어 종료 시 Start 표시와 FOG 상태를 동기화한다.
         if hasattr(self, "vapor_sequence_start_button"):
             self.vapor_sequence_start_button.set_state(
@@ -2838,15 +2895,15 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.refresh_vapor_control_info()
 
     def _vapor_auto_live_percent(self, laser: str) -> float:
-        """Use a fresh, direct PM101 mW sample, not the OCE-held UI value.
+        """OCE가 고정한 UI 값이 아니라 PM101에서 직접 받은 최신 mW 샘플로 투과율(%)을 계산한다.
 
-        D3060/D3062 fallback values are raw, not calibrated mW; automatic
-        feedback must not treat an unconfigured COM port's raw data as mW.
+        D3060/D3062 대체값은 보정되지 않은 원시값이므로, COM 포트가 없는 채널의
+        원시값을 mW로 취급해 자동 피드백에 쓰면 안 된다.
         """
         manager = getattr(self, "pm101_manager", None)
         if manager is None or not manager.is_configured(laser):
             raise ValueError("선택한 파장의 PM101 COM 포트를 먼저 설정하세요.")
-        sample = manager.snapshot(laser)  # PM101Manager: max_age=2s
+        sample = manager.snapshot(laser)  # PM101Manager: 최대 2초 지난 값까지 유효
         if not sample.get("enabled") or sample.get("mw") is None:
             raise ValueError("PM101 측정값이 2초 이내 갱신되지 않았습니다.")
         reference = float(self.vapor_powermeter_reference_entries[laser].get_value())
@@ -2868,10 +2925,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
 
     def _enable_feedback_fans(self, *, oce_initial: bool = False,
                               fog_off: bool = False) -> bool:
-        """Start selected FOGs and the three FANs; at target 100%, FANs only.
+        """선택된 FOG와 FAN 3대를 켠다. 목표 100%면 FAN만 켠다.
 
-        UI starts use operator inputs unchanged except for the 100% clear mode.
-        STATIC -> DYNAMIC preserves the physical output selection.
+        UI 시작은 100% 투명 모드를 빼고 운전자 입력값을 그대로 쓴다.
+        STATIC → DYNAMIC 복귀는 실제 출력 선택을 유지한다.
         """
         outputs = getattr(self, "vapor_buttons", {})
         self._vapor_auto_start_error = None
@@ -2906,8 +2963,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
 
         newly_enabled_fans = []
         try:
-            # Switch FOGs OFF while rewriting their stored duty setpoints;
-            # never briefly spray with a stale PLC duty or turn a zero FOG ON.
+            # 저장된 듀티 설정값을 다시 쓰는 동안 FOG는 OFF로 둔다.
+            # 예전 PLC 듀티로 잠깐 분무하거나 듀티 0인 FOG를 켜는 일이 없게 한다.
             for no in (1, 2, 3):
                 name = f"humidifier{no}"
                 if not self.write_vapor_command(name, False):
@@ -2919,7 +2976,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 self.plc_controller.write_int32(
                     f"D{3200 + (no - 1) * 2}", fog_plc[no])
 
-            # One D3138 speed setpoint controls all three aerosol supply fans.
+            # D3138 속도 설정값 하나가 수증기 공급 FAN 3대를 모두 제어한다.
             self.plc_controller.set_device(
                 "D3138", round(fan_percent * VAPOR_PERCENT_PLC_SCALE))
             for no in (1, 2, 3):
@@ -2940,9 +2997,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                     raise PLCError(f"FOG {no} ON 명령 실패")
                 outputs[name].set_state(True)
                 outputs[name].set_text(f"Fog {no} ON")
-            # A SICD start changes the actual PLC outputs, so reflect the
-            # successful preset in the UI as well. Manual starts do not
-            # overwrite any operator-entered values.
+            # SICD 시작은 실제 PLC 출력을 바꾸므로, 성공한 프리셋을
+            # UI에도 반영한다. 수동 시작은 운전자가 입력한 값을
+            # 덮어쓰지 않는다.
             if oce_initial or fog_off:
                 for no in (1, 2, 3):
                     self.vapor_fog_current_boxes[no].set_value(f"{fog_duties[no]:.1f}")
@@ -2968,7 +3025,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return True
 
     def _vapor_auto_target_percent(self) -> float:
-        """Live UI or SICD setpoint; the 100% special case applies to both."""
+        """자동제어 목표 투과율: OCE DYNAMIC/READY 중이면 SICD 목표, 아니면 UI 입력값. 0~100%."""
         target = (float(self._oce_pid_target_percent)
                   if getattr(self, "_oce_aerosol_supply_state", 0) in (0x01, 0x02)
                   and getattr(self, "_oce_pid_target_percent", None) is not None
@@ -2978,7 +3035,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return target
 
     def _reset_vapor_feedback_window(self) -> None:
-        """Never reuse the prior target's 10-second sample or step history."""
+        """이전 목표의 10초 샘플이나 단계 이력을 재사용하지 않도록 피드백 구간을 초기화한다."""
         self.vapor_control.reset()
         self._vapor_auto_samples = []
         self._vapor_auto_last_step_at = None
@@ -2990,11 +3047,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._oce_vapor_feedback_target = None
 
     def _enter_vapor_100_mode(self) -> bool:
-        """Physical FOG1~3 OFF and duty=0; preserve FAN ON and its speed."""
+        """100% 모드 진입: FOG1~3을 실제로 OFF하고 듀티 0. FAN ON과 속도는 유지한다."""
         failed = []
         for no in (1, 2, 3):
             name = f"humidifier{no}"
-            # Send an explicit OFF even if the button already says OFF.
+            # 버튼이 이미 OFF로 보여도 명시적으로 OFF를 보낸다.
             if self.write_vapor_command(name, False):
                 button = self.vapor_buttons[name]
                 button.set_state(False)
@@ -3023,7 +3080,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return True
 
     def _exit_vapor_100_mode(self) -> bool:
-        """Resume normal control with FOG2=10%, FOG1/3 OFF; FAN unchanged."""
+        """100% 모드 해제: FOG2=10%, FOG1/3 OFF로 일반 제어 재개. FAN은 그대로."""
         self._vapor_auto_armed.clear()
         self._vapor_auto_generation += 1
         failed = []
@@ -3064,21 +3121,20 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return True
 
     def _stop_vapor_pid_and_outputs(self) -> bool:
-        """Explicit AUTO OFF / OCE STOP: halt PID, then turn FOG/FAN 1~3 OFF.
+        """명시적 AUTO OFF / OCE STOP: PID를 멈춘 뒤 FOG/FAN 1~3을 끈다.
 
-        STATIC must instead use stop_vapor_autocontrol() directly so
-        its last ON states and output setpoints remain unchanged.
+        STATIC은 마지막 ON 상태와 출력 설정을 유지해야 하므로 대신 stop_vapor_autocontrol()을 직접 쓴다.
         """
         self.stop_vapor_autocontrol()
-        # Safety: never override the laser-operation output hold.
+        # 안전: 레이저 운전 출력 유지 상태는 절대 덮어쓰지 않는다.
         if getattr(self, '_oce_vapor_static_hold', False):
             return False
         failed = []
         for prefix, title in (("humidifier", "Fog"), ("dehumidifier", "Fan")):
             for no in (1, 2, 3):
                 name = f"{prefix}{no}"
-                # Send an explicit PLC OFF even if the UI button already shows
-                # OFF: a previous command may have been lost or interrupted.
+                # UI 버튼이 이미 OFF여도 PLC에 명시적으로 OFF를 보낸다.
+                # 이전 명령이 유실되거나 중단됐을 수 있다.
                 if self.write_vapor_command(name, False):
                     button = self.vapor_buttons[name]
                     button.set_state(False)
@@ -3095,9 +3151,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
     def toggle_vapor_autocontrol(
             self, enabled: bool, *, laser: str | None = None,
             from_oce: bool = False, preserve_outputs: bool = False) -> None:
-        """Start only the selected 589/1064 channel; never auto-power optics."""
+        """투과율 자동제어 시작/정지. 선택한 589/1064 채널만 시작하며 광학 장치 전원을 자동으로 켜지 않는다."""
         if not enabled:
-            # Ignore an OFF callback from a wavelength that is not in control.
+            # 제어 중이 아닌 파장의 OFF 콜백은 무시한다.
             if laser is not None and self._vapor_auto_enabled and laser != self._vapor_auto_laser:
                 self._sync_vapor_control_buttons()
                 return
@@ -3118,8 +3174,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 messagebox.showwarning("투과율 제어 시작 불가", message)
 
         if laser is None:
-            # Legacy caller without a wavelength: use the selected control
-            # channel even when both measuring lasers are ON.
+            # 파장 인자가 없는 예전 호출부: 두 측정 레이저가 모두 켜져 있어도
+            # 선택된 제어 채널을 쓴다.
             laser = getattr(self, "selected_vapor_laser", None)
         if laser not in VAPOR_LASER_DEVICES:
             reject("제어할 파장(589 또는 1064)을 확인하세요.")
@@ -3129,8 +3185,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             return
         channel = "589" if laser == "laser589" else "1064"
         meter = "powermeter589" if laser == "laser589" else "powermeter1064"
-        # Check before touching FOG/FAN. These buttons represent successful
-        # UI-issued ON commands, not physical feedback from PLC M inputs.
+        # FOG/FAN을 건드리기 전에 검사한다. 이 버튼들은 UI가 보낸 ON 명령의
+        # 성공 여부를 나타낼 뿐, PLC M 입력의 실제 피드백이 아니다.
         if not self.vapor_buttons[laser].state:
             reject(f"{channel} 레이저가 OFF 상태입니다. 레이저를 먼저 켜세요.")
             return
@@ -3146,8 +3202,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             reject(str(error))
             return
 
-        # For target 100% do not briefly start a FOG: run FANs only.
-        # STATIC resumes preserve existing output states (including all-FOG-OFF).
+        # 목표 100%면 FOG를 잠깐도 켜지 않고 FAN만 돌린다.
+        # STATIC 복귀는 기존 출력 상태(모든 FOG OFF 포함)를 유지한다.
         fog_off = target == 100.0
         any_fog_on = any(self.vapor_buttons[f"humidifier{no}"].state
                          for no in (1, 2, 3))
@@ -3171,8 +3227,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._vapor_auto_armed.set()
         self._vapor_auto_laser = laser
         self._vapor_auto_generation += 1
-        # 100% starts are FAN-only. A STATIC resume with FOG already OFF
-        # must also be treated as a clear-mode state (even if target changed).
+        # 100% 시작은 FAN 전용이다. FOG가 이미 꺼진 STATIC 복귀도
+        # (목표가 바뀌었더라도) 투명 모드 상태로 취급해야 한다.
         self._vapor_auto_clear_for_100 = (not any_fog_on if preserve_outputs else fog_off)
         self._vapor_auto_clear_pending = False
         self._vapor_auto_last_step_at = None
@@ -3181,7 +3237,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._oce_vapor_ready_windows = 0
         self._oce_vapor_feedback_ready = False
         self._oce_vapor_feedback_target = None
-        # Start a fresh, full 10-second feedback window before first step.
+        # 첫 조절 전에 완전한 10초 피드백 구간을 새로 시작한다.
         self._vapor_auto_due_at = time.monotonic() + self.vapor_control.config.interval_sec
         self._vapor_auto_active_outputs = None
         self._vapor_auto_set_readonly(True)
@@ -3191,14 +3247,14 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         print(f"[투과율 자동제어] 시작: {laser}")
 
     def stop_vapor_autocontrol(self, reason: str = "") -> None:
-        """Stop only AUTO writes; leave last output in place for manual mode."""
+        """자동 쓰기만 멈춘다. 수동 모드를 위해 마지막 출력은 그대로 둔다."""
         was_enabled = self._vapor_auto_enabled
         was_from_oce = getattr(self, "_vapor_auto_from_oce", False)
         self._vapor_auto_enabled = False
         self._vapor_auto_session += 1
         self._vapor_auto_from_oce = False
         self._vapor_auto_armed.clear()
-        self._vapor_auto_generation += 1  # invalidate *queued* PLC writes
+        self._vapor_auto_generation += 1  # 큐에 들어가 있는 PLC 쓰기 무효화
         job = self._vapor_auto_job
         self._vapor_auto_job = None
         if job is not None:
@@ -3234,6 +3290,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             print("[투과율 자동제어] 수동제어 복귀")
 
     def _poll_vapor_autocontrol(self, session: int | None = None) -> None:
+        """수증기 자동제어 주기 처리(250ms마다 재예약).
+
+        PM101 투과율을 1초 간격으로 모아 10초 평균을 만들고, vapor_control로 다음 FOG 듀티를 계산해
+        PLC에 쓴다. OCE READY 판정, 100% 모드 전환, 초기값 학습(26.12.11)도 여기서 처리한다.
+        """
         if session is not None and session != self._vapor_auto_session:
             return
         self._vapor_auto_job = None
@@ -3242,8 +3303,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         if not self._vapor_control_ready():
             self.stop_vapor_autocontrol("PLC 상태 갱신 지연/통신 오류 또는 점검·정지 상태입니다.")
             return
-        # The unrelated measurement laser may turn ON/OFF at any time.
-        # Only the selected channel's laser and meter are required for PID.
+        # 관련 없는 측정 레이저는 언제든 켜지거나 꺼질 수 있다.
+        # PID에는 선택 채널의 레이저와 미터만 필요하다.
         if not self.vapor_buttons[self._vapor_auto_laser].state:
             self.stop_vapor_autocontrol("자동제어 중 선택한 레이저가 OFF 되었습니다.")
             return
@@ -3257,8 +3318,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             self.stop_vapor_autocontrol(str(error))
             return
         if target_now == 100.0 and not self._vapor_auto_clear_for_100:
-            # Invalidate queued step writes BEFORE any OFF command. Wait for
-            # an in-flight PLC write to finish so it cannot re-enable FOG duty.
+            # OFF 명령 전에 큐의 단계 쓰기를 무효화한다. 진행 중인 PLC 쓰기가
+            # FOG 듀티를 다시 켜지 않도록 끝날 때까지 기다린다.
             if not self._vapor_auto_clear_pending:
                 self._vapor_auto_armed.clear()
                 self._vapor_auto_generation += 1
@@ -3272,7 +3333,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             if not self._enter_vapor_100_mode():
                 return
         elif target_now != 100.0 and self._vapor_auto_clear_pending:
-            # A new non-100 target arrived before the OFF transition applied.
+            # OFF 전환이 적용되기 전에 100이 아닌 새 목표가 들어왔다.
             self._vapor_auto_clear_pending = False
             self._vapor_auto_armed.set()
             self._reset_vapor_feedback_window()
@@ -3288,7 +3349,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         if outputs != self._vapor_auto_active_outputs:
             self.vapor_control.reset()
             self._vapor_auto_active_outputs = outputs
-        # Never accumulate writes faster than PLC's command thread handles them.
+        # PLC 명령 스레드가 처리하는 속도보다 빨리 쓰기를 쌓지 않는다.
         if self._vapor_auto_pending:
             if not all(future.done() for future in self._vapor_auto_pending):
                 self._vapor_auto_job = self.after(250, lambda session=self._vapor_auto_session: self._poll_vapor_autocontrol(session))
@@ -3314,9 +3375,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             self._vapor_auto_pending_values = None
             self._vapor_auto_pending_generation = None
         now = time.monotonic()
-        # Sample every second over 2 full 5-second PLC FOG duty cycles.
-        # A single snapshot at the window boundary tracks PWM phase and causes
-        # hunting even when the *mean* transmittance is close to target.
+        # PLC FOG 듀티 주기(5초) 2번에 걸쳐 1초마다 샘플링한다.
+        # 구간 끝에서 한 번만 측정하면 PWM 위상을 따라가게 되어, 평균 투과율이
+        # 목표에 가까워도 헌팅(진동)이 생긴다.
         last_check = getattr(self, "_vapor_auto_last_feedback_check_at", None)
         if (last_check is None or now - last_check >= 1.0
                 or now >= self._vapor_auto_due_at):
@@ -3326,7 +3387,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 if not hasattr(self, "_vapor_auto_samples"):
                     self._vapor_auto_samples = []
                 self._vapor_auto_samples.append((now, sample))
-                # Bound memory even if a periodic GUI callback runs late.
+                # 주기 GUI 콜백이 늦게 실행돼도 메모리 사용량을 제한한다.
                 window = self.vapor_control.config.interval_sec
                 self._vapor_auto_samples = [
                     (t, v) for t, v in self._vapor_auto_samples
@@ -3339,8 +3400,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             try:
                 target = target_now
                 samples = [value for _stamp, value in self._vapor_auto_samples]
-                # Require coverage of almost the whole 10-second window: an
-                # average over just a few seconds could chase the 5s FOG PWM.
+                # 10초 구간의 거의 전체를 덮는 샘플이 필요하다. 몇 초만의 평균은
+                # 5초 FOG PWM을 쫓아가게 될 수 있다.
                 if (len(samples) < 7 or not self._vapor_auto_samples
                         or self._vapor_auto_samples[0][0] > now - self.vapor_control.config.interval_sec + 2.0):
                     raise ValueError(f"{self.vapor_control.config.interval_sec:g}초 제어 구간의 PM101 측정 데이터가 부족합니다.")
@@ -3351,8 +3412,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                       if self._vapor_auto_last_step_at is None
                       else now - self._vapor_auto_last_step_at)
                 if self._vapor_auto_clear_for_100:
-                    # 100% is an intentional all-FOG-OFF mode, NOT a PID
-                    # request to increase duty if the reading exceeds 100%.
+                    # 100%는 의도적인 모든 FOG OFF 모드이지, 측정값이 100%를 넘을 때
+                    # 듀티를 올리라는 PID 요청이 아니다.
                     new_fog, error = {}, measured - target
                     self.vapor_control._step_state = "100% FOG OFF 유지"
                     self.vapor_control._step_reason = "목표 100%: FOG1~3 OFF / FAN 유지"
@@ -3371,11 +3432,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 if learned is not None and not self._vapor_auto_clear_for_100:
                     self._learn_vapor_initial_duty(*learned)
                 ##### 수정 26.12.11 끝 ###
-                # Two consecutive in-band 10s windows -> READY. Once READY,
-                # latch it for the current OCE command even if measured error
-                # later exceeds +/-5%p. Keep feedback running. OCE STOP,
-                # firing, or a new target/wavelength commands the transition.
-                # These are real PM101 samples, not rounded UI data.
+                # 목표 범위 안 10초 구간이 2번 연속이면 READY. READY가 되면
+                # 이후 오차가 +/-5%p를 넘어도 현재 OCE 명령 동안은 유지한다.
+                # 피드백 제어는 계속한다. OCE STOP, 발사, 새 목표/파장이
+                # 상태 전환을 명령한다.
+                # 반올림된 UI 값이 아니라 실제 PM101 샘플이다.
                 if (getattr(self, "_vapor_auto_from_oce", False)
                         and getattr(self, "_oce_pid_target_percent", None) == target):
                     if self._oce_vapor_feedback_target != target:
@@ -3387,9 +3448,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                     self._oce_vapor_feedback_target = target
                     if self._oce_vapor_ready_windows >= 2:
                         self._oce_vapor_feedback_ready = True
-                    # Never clear the READY flag merely because a later
-                    # control window exceeds the tolerance; it is a latched
-                    # state until OCE changes mode, wavelength or target.
+                    # 나중 제어 구간이 허용 범위를 넘었다는 이유만으로 READY 플래그를
+                    # 지우지 않는다. OCE가 모드·파장·목표를 바꿀 때까지
+                    # 고정(latch)된 상태다.
                 else:
                     self._oce_vapor_ready_windows = 0
                     self._oce_vapor_feedback_ready = False
@@ -3400,15 +3461,15 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                         changes.append((f"D{3200 + (no - 1) * 2}",
                                         round(value * VAPOR_PERCENT_PLC_SCALE),
                                         self.vapor_fog_current_boxes[no], value, no))
-                # Guard is checked again by the PLC owner at execution time,
-                # so queued writes cannot run after OFF / emergency / shutdown.
+                # 가드는 PLC 소유 스레드가 실행 시점에 다시 검사하므로,
+                # 큐의 쓰기가 OFF/비상정지/종료 뒤에 실행될 수 없다.
                 generation = self._vapor_auto_generation
                 pending = []
                 for address, plc_value, entry, value, fog_no in changes:
-                    # Re-check the specific FOG ON state at execution time: no
-                    # pending auto update may target a FOG turned OFF later.
+                    # 실행 시점에 해당 FOG의 ON 상태를 다시 확인한다. 대기 중인 자동 갱신이
+                    # 나중에 꺼진 FOG에 쓰지 않게 한다.
                     def allowed(generation=generation):
-                        # Called on the COM worker thread. No Tk calls here.
+                        # COM 작업 스레드에서 호출된다. 여기서는 Tk 호출 금지.
                         return (self._vapor_auto_armed.is_set()
                                 and generation == self._vapor_auto_generation)
                     pending.append(self.plc_controller.submit(
@@ -3518,7 +3579,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             seconds = float(value)
             if not math.isfinite(seconds):
                 raise ValueError("승온시간은 유효한 숫자로 입력하세요.")
-            # Check exact 0.1 s increments before writing the single PLC WORD.
+            # PLC 1워드에 쓰기 전에 정확히 0.1초 단위인지 확인한다.
             scaled = seconds * VAPOR_RISE_TIME_PLC_SCALE
             if abs(scaled - round(scaled)) > 1e-8:
                 raise ValueError("승온시간은 0.1초 단위로 입력하세요.")
@@ -3576,6 +3637,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
 
     # 자동 분석 기록: 그래프 USB 저장과 별개. 기록 정지마다 한 파일 생성.
     def _vapor_analysis_snapshot(self) -> dict[str, object]:
+        """분석 로그 한 행에 넣을 현재 화면 값(목표, FOG/FAN 설정·ON 상태, 제어 상태 등)을 모은다."""
         def number(widget):
             try:
                 value = float(widget.get_value())
@@ -3618,11 +3680,13 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return result
 
     def start_vapor_analysis_capture(self) -> None:
-        # Create a new self-contained analysis run for each Record Start.
+        """새 분석 기록(VaporAnalysisCapture)을 시작한다."""
+        # 기록 시작마다 독립된 새 분석 기록을 만든다.
         self._vapor_analysis_capture = VaporAnalysisCapture()
         self.append_vapor_analysis_event("기록시작")
 
     def append_vapor_analysis_event(self, kind: str, sample=None, *, control=None) -> None:
+        """분석 기록에 이벤트 행을 추가한다. sample은 측정값, control은 제어 판단 값."""
         capture = getattr(self, "_vapor_analysis_capture", None)
         if capture is None:
             return
@@ -3642,6 +3706,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
 
     ##### 수정 26.12.11 ###
     def save_vapor_analysis_on_stop(self, kind: str = "기록정지") -> None:
+        """분석 기록을 마무리하고 CSV로 백그라운드 저장한다(26.12.11: 파일 이름 vaporlog_… 형식)."""
     ##### 수정 26.12.11 끝 ###
         capture = getattr(self, "_vapor_analysis_capture", None)
         self._vapor_analysis_capture = None
@@ -3652,7 +3717,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         ##### 수정 26.12.11 끝 ###
                        values=self._vapor_analysis_snapshot())
         if capture.samples == 0 and capture.controls == 0:
-            # An immediate Start/Stop is not useful diagnostic data.
+            # 곧바로 Start/Stop한 기록은 진단 데이터로 쓸모가 없다.
             return
         rows = capture.snapshot()
         ##### 수정 26.12.11 ###
@@ -3665,8 +3730,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 return VaporAnalysisCapture.save(rows, stem=stem)
                 ##### 수정 26.12.11 끝 ###
             except OSError:
-                # If the EXE lives in a protected install folder, still save
-                # into the user's Documents instead of losing the experiment.
+                # EXE가 보호된 설치 폴더에 있어 저장이 안 되면, 실험 데이터를 잃지 않도록
+                # 사용자 문서 폴더에 대신 저장한다.
                 backup = (Path.home() / "Documents" / "AtmosphereSimulator"
                           / "analysis_logs")
                 ##### 수정 26.12.11 ###
@@ -3682,8 +3747,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
 
         background = getattr(self, "_background_files", None)
         if background is not None:
-            # The shared background worker callback gets no return value;
-            # retain the produced path for the main-thread success callback.
+            # 공용 백그라운드 작업의 콜백은 반환값을 받지 못하므로,
+            # 만들어진 경로를 보관해 메인 스레드 성공 콜백에서 쓴다.
             result = {}
             def write_file():
                 result["path"] = save()
@@ -3779,6 +3844,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             return 1000
 
     def vapor_view_duration(self) -> float:
+        """그래프에 보여줄 시간 폭(초) = 표시 샘플 수 x 측정 간격."""
         try:
             interval = float(self.vapor_interval_entry.get_value())
             if not math.isfinite(interval) or interval <= 0:
@@ -3793,12 +3859,14 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             return 100.0
 
     def vapor_view_window(self) -> tuple[float, float, float]:
+        """현재 그래프 시간 창 (시작, 끝, 전체 길이)."""
         start = None if self._vapor_follow_latest else self._vapor_view_start
         window = self.vapor_history.window(self.vapor_view_duration(), start)
         self._vapor_view_start = window[0]
         return window
 
     def scroll_vapor_chart(self, action: str, value: str, unit: str = "") -> None:
+        """그래프 스크롤바 이동 처리."""
         start, end, extent = self.vapor_view_window()
         duration = end - start
         if action == "moveto":
@@ -3812,6 +3880,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.draw_transmittance_data()
 
     def cancel_vapor_measurement_job(self) -> None:
+        """예약된 다음 측정을 취소한다."""
         if self._vapor_measurement_job is None:
             return
         try:
@@ -3821,6 +3890,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._vapor_measurement_job = None
 
     def schedule_next_vapor_measurement(self) -> None:
+        """측정 간격 뒤 다음 수증기 측정을 예약한다."""
         interval_ms = self.vapor_measurement_interval_ms()
         if interval_ms is None or not self.vapor_measurement_enabled():
             self._vapor_measurement_job = None
@@ -3857,9 +3927,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             if laser == self.selected_vapor_laser:
                 percent = self.effective_vapor_transmittance(percent)
             values.extend((measurement, percent))
-        # Preserve the reference actually used for each recorded transmittance.
-        # References can change while recording, so export-time settings alone
-        # cannot explain older percentages in the same CSV.
+        # 각 투과율 기록에 실제로 쓴 기준값을 함께 보관한다.
+        # 기록 중에 기준값이 바뀔 수 있으므로, 내보낼 때의 설정값만으로는
+        # 같은 CSV의 예전 투과율을 설명할 수 없다.
         references = {}
         for laser in VAPOR_LASER_DEVICES:
             try:
@@ -3873,9 +3943,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             reference1064=references["laser1064"],
         )
         self.append_vapor_analysis_event("측정", self.vapor_history.samples[-1])
-        # When scrolled to past graph data, the selected window does not change.
-        # Update the scrollbar at most once a second rather than repeatedly
-        # seeking and repainting the same old samples at every 100ms reading.
+        # 과거 그래프로 스크롤해 둔 상태에서는 선택 구간이 바뀌지 않는다.
+        # 100ms 측정마다 같은 옛 샘플로 이동·다시 그리기를 반복하지 않고
+        # 스크롤바는 최대 1초에 한 번만 갱신한다.
         redraw = getattr(self, "_vapor_follow_latest", True)
         if not redraw:
             now = time.monotonic()
@@ -3902,12 +3972,14 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.update_vapor_runtime_label()
 
     def current_vapor_elapsed(self) -> float:
+        """수증기 기록 경과시간(초)."""
         elapsed = self._vapor_elapsed_seconds
         if self._vapor_started_at is not None:
             elapsed += time.monotonic() - self._vapor_started_at
         return elapsed
 
     def update_vapor_runtime_label(self) -> None:
+        """경과시간 라벨을 '분 m 초 s'로 갱신한다."""
         if not hasattr(self, "vapor_runtime_label"):
             return
         total_seconds = int(self.current_vapor_elapsed())
@@ -3915,6 +3987,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.vapor_runtime_label.configure(text=f"{minutes} m {seconds:02d} s")
 
     def update_vapor_runtime_display(self) -> None:
+        """경과시간 표시를 주기적으로 갱신한다."""
         self.update_vapor_runtime_label()
         if self.running:
             self._vapor_runtime_job = self.after(
@@ -3947,6 +4020,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.save_usb_data()
 
     def finish_vapor_usb_feedback(self) -> None:
+        """USB 저장 버튼 눌림 표시를 되돌린다."""
         self.vapor_usb_button.set_state(False)  # F: 아이보리 유지
 
     def click_vapor_clear_data(self) -> None:
@@ -3955,6 +4029,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.clear_vapor_data()
 
     def finish_vapor_clear_feedback(self) -> None:
+        """지우기 버튼 눌림 표시를 되돌린다."""
         self.vapor_clear_button.set_state(False)  # F: 아이보리 유지
 
     def save_usb_data(self) -> None:
@@ -3979,8 +4054,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             return
 
         settings = self.get_vapor_settings()
-        # Capture the entire in-memory history now; write only after the user
-        # selects a destination. Additional measurements continue independently.
+        # 메모리의 전체 이력을 지금 캡처하고, 사용자가 저장 위치를 고른 뒤에만 쓴다.
+        # 측정은 그와 별개로 계속된다.
         samples = self.vapor_history.export_samples()
         def write_file():
             with open(
@@ -3990,8 +4065,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 encoding="utf-8-sig",
             ) as csv_file:
                 writer = csv.writer(csv_file)
-                # Match the measurement CSV layout: one metadata line followed
-                # by seven aligned columns, with both references per sample.
+                # 측정 CSV 형식에 맞춤: 메타데이터 1줄 뒤에
+                # 정렬된 7개 열, 샘플마다 두 기준값 포함.
                 writer.writerow([
                     "데이터 주기(sec)", f"{float(settings['sample_interval_sec']):.15g}",
                     "", "", "", "", "",
@@ -4005,9 +4080,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                     "1064 파워미터 측정값(mW)",
                     "1064 투과율(%)",
                 ])
-                # Keep fractional power readings and the actual reference used
-                # when each sample was captured.  Three-decimal elapsed time
-                # and percentage values match the supplied example CSV.
+                # 소수 파워 측정값과 각 샘플 캡처 당시 실제 기준값을 유지한다.
+                # 경과시간과 퍼센트는 소수 셋째 자리로,
+                # 제공된 예시 CSV와 맞춘다.
                 def csv_3dp(value):
                     return f"{value:.3f}".rstrip("0").rstrip(".")
                 writer.writerows((
@@ -4035,8 +4110,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         saved()
 
     def clear_vapor_data(self) -> None:
+        """그래프 측정 이력을 지운다(분석 로그에는 '기록초기화' 이벤트만 남김)."""
         self.vapor_history.clear()
-        # Do not discard earlier diagnostic samples when the graph is cleared.
+        # 그래프를 지워도 이전 진단 샘플은 버리지 않는다.
         if getattr(self, "_vapor_analysis_capture", None) is not None:
             analysis = getattr(self, "append_vapor_analysis_event", None)
             if callable(analysis):
@@ -4073,9 +4149,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return True
 
     def select_section(self, section: int, state: bool) -> None:
+        """난류 섹션(1~3) 선택. 같은 섹션을 다시 누르면 1구간 PID를 다시 적용한다."""
         if not state:
-            # Re-clicking the already-selected section must still allow the
-            # operator to apply its PID after PLC connects.
+            # 이미 선택된 섹션을 다시 눌러도 PLC 연결 후
+            # 그 구간 PID를 적용할 수 있어야 한다.
             self.section_buttons[section - 1].set_state(True)
             if self.current_section == section and self.current_zone == 1:
                 self._heater_pid_apply_for_control_selection(section, 1)
@@ -4107,9 +4184,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.restart_active_circulations()
 
     def click_zone(self, zone: int, state: bool) -> None:
+        """난류 구간(1~10) 선택. 같은 구간을 다시 누르면 PID 적용 명령으로 처리한다."""
         if not state:
-            # The initial 1-1 selection is already lit; re-click is a valid
-            # explicit PID apply command, not a deselection.
+            # 처음 1-1 선택은 이미 켜져 있다. 다시 누르는 것은 선택 해제가 아니라
+            # 명시적인 PID 적용 명령이다.
             self.zone_buttons[zone - 1].set_state(True)
             if self.current_zone == zone:
                 self._heater_pid_apply_for_control_selection(self.current_section, zone)
@@ -4129,6 +4207,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         print(f"구간 {self.current_section}-{zone} ON")
 
     def click_system_select(self, system: int, state: bool) -> None:
+        """난류 시스템(1/2) 선택 토글. 튜닝·냉각모드 중에는 바꿀 수 없다."""
         if getattr(self, "_heater_tune_active", False):
             button = self.system_select_buttons[system - 1]
             button.set_state(not state)
@@ -4246,6 +4325,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         state: bool,
         button: GradientButton | None = None,
     ) -> None:
+        """난류 FAN 버튼 처리: 기본 FAN 선택을 바꾸고, 운전 중이면 PLC에 명령한다."""
         key = (system, is_heater, fan_no)
         if self.cooling_mode_is_active():
             self.set_fan_state(system, is_heater, fan_no, True)
@@ -4265,11 +4345,13 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.set_fan_state(system, is_heater, fan_no, state)
 
     def cooling_mode_is_active(self) -> bool:
+        """냉각모드가 진행 중인지."""
         return bool(self._cooling_previous_airflows is not None or self._cooling_mode_job is not None or (
             self.cooling_mode_button is not None and self.cooling_mode_button.state
         ))
 
     def system_fans_can_run(self, system: int) -> bool:
+        """해당 시스템 FAN을 돌려도 되는지(운전 중, 선택됨, 냉각모드·비상정지 아님)."""
         return bool(
             self.system_running and system in self.running_systems
             and self.system_select_buttons[system - 1].state
@@ -4278,11 +4360,13 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         )
 
     def show_basic_fan_selection(self, system: int) -> None:
+        """해당 시스템 FAN 버튼을 기본 선택 상태로 표시한다."""
         for is_heater, fan_no in FAN_LAYOUT:
             self.set_fan_state(system, is_heater, fan_no,
                                self.basic_fan_states[(system, is_heater, fan_no)])
 
     def start_system_fans(self, system: int) -> bool:
+        """해당 시스템 FAN 운전: 순환모드면 순환 시작, 아니면 기본 선택대로 ON/OFF 명령."""
         if not self.system_fans_can_run(system):
             return False
         if self.circulation_active[system]:
@@ -4296,6 +4380,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return True
 
     def stop_system_fans(self, system: int) -> bool:
+        """해당 시스템 FAN을 모두 OFF한다(순환모드 표시는 유지)."""
         self.cancel_circulation_job(system)
         # STOP은 모드 변경이 아니다. 순환모드/마지막 단계 표시를 유지한다.
         if not self.circulation_active[system]:
@@ -4719,6 +4804,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.circulation_current_stage[system] = None
 
     def cancel_circulation_job(self, system: int) -> None:
+        """해당 시스템의 FAN 순환 타이머를 취소한다."""
         job = self.circulation_jobs.get(system)
         if job is not None:
             try:
@@ -4734,6 +4820,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         fan_no: int,
         state: bool,
     ) -> None:
+        """FAN 버튼 표시 상태와 문구를 바꾼다(PLC 쓰기 없음)."""
         button = self.fan_buttons[(system, is_heater, fan_no)]
         button.set_state(state)
         fan_type = fan_type_name(is_heater)
@@ -4799,10 +4886,12 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return temperature, cwind_percent, duration_min
 
     def apply_cooling_settings(self) -> None:
+        """냉각모드 설정값 라벨에 저장된 값을 표시한다."""
         for label, value in zip(self.cooling_setting_labels, self.pattern_data["cooling_settings"]):
             label.set_value(str(value))
 
     def set_cooling_setting(self, label: NumericValueLabel, value: str) -> None:
+        """냉각모드 설정값 하나를 바꾸고 검사 후 파일에 저장한다. 잘못되면 되돌린다."""
         previous = label.get_value()
         label.set_value(value)
         values = self.get_cooling_mode_values()
@@ -4850,6 +4939,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return fans_ok and run_ok and airflows_ok
 
     def capture_pre_cooling_airflows(self) -> bool:
+        """냉각모드 진입 전 FAN 풍량 설정값을 저장해 둔다."""
         if self._cooling_previous_airflows is not None:
             return True
         try:
@@ -4863,6 +4953,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         return True
 
     def restore_pre_cooling_airflows(self) -> bool:
+        """냉각모드 종료 시 저장해 둔 FAN 풍량을 PLC에 다시 쓴다."""
         if self._cooling_previous_airflows is None:
             return True
         ok = True
@@ -4986,6 +5077,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.set_cooling_mode_button(not self.stop_cooling_outputs())
 
     def save_control(self) -> None:
+        """현재 구간 설정을 저장한다(Save 버튼)."""
         self.store_current_zone_settings()
         if not self.save_pattern_file():
             messagebox.showerror(
@@ -5005,6 +5097,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         print("zone setting values:", self.get_zone_setting_values())
 
     def recall_control(self) -> None:
+        """저장된 설정을 다시 불러와 적용한다(Recall 버튼). 냉각모드 중에는 불가."""
         if self.cooling_mode_is_active():
             messagebox.showwarning("Recall 제한", "냉각모드 OFF 후 RECALL을 실행하세요.")
             return
@@ -5188,7 +5281,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             if not line or line.startswith(";"):
                 continue
 
-            # Port settings are stored above the first [zone] in the same DAT.
+            # 포트 설정은 같은 DAT의 첫 [구간] 위에 저장된다.
             if line.partition(",")[0].strip() in (
                 "PM101_589", "PM101_1064", "PM101_BAUDRATE", "PM101_POLL_SECONDS"
             ):
@@ -5434,17 +5527,18 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         heater: bool,
         state: bool,
     ) -> None:
+        """패턴 편집 화면의 FAN 버튼 문구를 바꾼다."""
         button.set_text(
             fan_button_text(system, fan_no, heater, state)
         )
 
     # PLC 상태 읽기 -----------------------------------------------------
     def start_plc_heartbeat(self) -> None:
-        """Start M100/M200 only after the main PLC Open() has succeeded."""
+        """메인 PLC Open이 성공한 뒤에만 M100/M200 하트비트를 시작한다."""
         if not ENABLE_PLC or getattr(self, "_closing", False):
             return
-        # The separate heartbeat COM worker must never connect ahead of the
-        # main PLC, nor during initial PBIT/probe/failed Open().
+        # 별도 하트비트 COM 스레드는 메인 PLC보다 먼저 연결하거나,
+        # 초기 PBIT/연결확인/Open 실패 중에 연결하면 안 된다.
         if not getattr(self, "_plc_ever_connected", False):
             return
         plc = getattr(self, "plc_controller", None)
@@ -5452,7 +5546,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             return
         if self._plc_heartbeat is None:
             self._plc_heartbeat = PLCHeartbeat(PLC_LOGICAL_STATION_NUMBER)
-            # Production uses a single attempt; also accepts simple test doubles.
+            # 운영 환경은 한 번만 시도한다. 단순 시험용 객체도 받는다.
             if hasattr(self._plc_heartbeat, "retry_on_failure"):
                 self._plc_heartbeat.retry_on_failure = False
             self._plc_heartbeat.start()
@@ -5473,6 +5567,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.poll_device_status()
 
     def _read_status_worker(self) -> None:
+        """PLC 상태 읽기 작업 스레드(자체 COM 연결).
+
+        100/200/500ms 그룹별로 상태를 읽어 캐시에 넣고 UI로 보내며, 1초마다 CBIT 센서 판정을 갱신한다.
+        PBIT/IBIT 중에는 CBIT 판정을 하지 않는다. 연결 실패 시 자동 재연결하지 않는다.
+        """
         pythoncom.CoInitialize()
         plc = None
         settings = None
@@ -5482,11 +5581,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                    "slow": STATUS_SLOW_REFRESH_MS / 1000.0}
         due_at = {group: 0.0 for group in periods}
         next_cbit_check_at = 0.0
-        # CBIT reuses 100-ms power-meter and 500-ms temperature status samples.
-        # A disconnected/restarted PLC cannot make a previous sample look fresh.
+        # CBIT는 100ms 파워미터와 500ms 온도 상태 샘플을 재사용한다.
+        # PLC가 끊겼다 다시 시작돼도 이전 샘플이 최신처럼 보이면 안 된다.
         cbit_group_updated_at: dict[str, float | None] = {"fast": None, "slow": None}
-        # After IBIT, both the meter snapshot and temperature snapshot must
-        # have been refreshed AFTER the diagnostic ends before CBIT resumes.
+        # IBIT 뒤에는 진단이 끝난 *이후* 미터 스냅샷과 온도 스냅샷이
+        # 모두 새로 갱신돼야 CBIT를 재개한다.
         post_ibit_fresh = {"fast": False, "slow": False}
         last_cbit_resume_generation = getattr(
             self.plc_controller, "_cbit_resume_generation", 0)
@@ -5537,9 +5636,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                             due_at[group] = received + periods[group]
                             if group in cbit_group_updated_at:
                                 cbit_group_updated_at[group] = received
-                        # A diagnostic may start while the status COM call is
-                        # in flight: check the flags AGAIN after the read.
-                        # Never run a CBIT verdict during PBIT/IBIT.
+                        # 상태 COM 호출 도중에 진단이 시작될 수 있으므로
+                        # 읽은 뒤에 플래그를 *다시* 확인한다.
+                        # PBIT/IBIT 중에는 CBIT 판정을 하지 않는다.
                         diagnostics_running = diagnostics_running or any(
                             event is not None and event.is_set()
                             for event in (pbit_busy, ibit_busy)
@@ -5554,8 +5653,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                             post_ibit_fresh = {"fast": False, "slow": False}
                             last_cbit_resume_generation = generation
                         if diagnostics_running:
-                            # Repeated diagnostics must always require a fresh
-                            # pair of reads after the MOST RECENT test.
+                            # 진단이 반복되면 항상 *가장 최근* 시험 이후의
+                            # 새 읽기 한 쌍이 필요하다.
                             post_ibit_fresh = {"fast": False, "slow": False}
                         if not diagnostics_running and recovering:
                             for group in post_ibit_fresh:
@@ -5564,9 +5663,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                         if (not diagnostics_running
                                 and (received >= next_cbit_check_at or recovering)
                                 and (not recovering or all(post_ibit_fresh.values()))):
-                            # Both status groups now contain post-IBIT reads.
-                            # Do not publish a FAIL from stale temperature or
-                            # from a meter still temporarily OFF during IBIT.
+                            # 두 상태 그룹 모두 IBIT 이후 값이 들어왔다.
+                            # 오래된 온도나 IBIT 중 잠깐 꺼진 미터 때문에
+                            # FAIL을 게시하지 않는다.
                             if getattr(plc, "test_mode", False):
                                 sensor_health = {key: 0 for key in CBIT_SENSOR_KEYS}
                             else:
@@ -5578,7 +5677,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                             self._cbit_sensor_snapshot = (sensor_health, received)
                             next_cbit_check_at = received + CBIT_CHECK_INTERVAL_SEC
                             if recovering:
-                                # Publish before releasing the OCE CBIT pause.
+                                # OCE CBIT 일시중지를 풀기 전에 먼저 게시한다.
                                 post_ibit_fresh = {"fast": False, "slow": False}
                                 resume_pending.clear()
                                 print("[CBIT] IBIT 종료 후 센서 상태 재확인 완료: 검사 재개",
@@ -5590,10 +5689,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                         print(f"PLC 상태 읽기 오류: {error}")
                         last_error = str(error)
                     result = (None, None, str(error), None)
-                    # A single failed status transaction must not flip two
-                    # normal thermometers to FAIL. Last confirmed raw readings
-                    # are retained only within their bounded age window.
-                    # On sustained failure, get_acm_cbit_sensor_state() fails.
+                    # 상태 읽기 한 번 실패로 정상 온도계 두 개를 FAIL로 바꾸면 안 된다.
+                    # 마지막으로 확인된 원시값은 정해진 유효시간 안에서만
+                    # 유지한다.
+                    # 실패가 계속되면 get_acm_cbit_sensor_state()가 FAIL을 낸다.
                     # 이 COM 객체의 연결/해제는 항상 같은 작업 스레드에서 한다.
                     try:
                         plc.disconnect()
@@ -5605,8 +5704,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                     pass
                 self._status_results.put_nowait(result)
                 if result[2] is not None:
-                    # User requested NO automatic PLC reconnection after failure.
-                    # Leave the error for the UI to report once, then stop.
+                    # 사용자 요청: 실패 후 PLC 자동 재연결 없음.
+                    # 오류는 UI가 한 번 보고하도록 남기고 종료한다.
                     break
                 else:
                     self._status_worker_stop.wait(
@@ -5627,7 +5726,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             pythoncom.CoUninitialize()
 
     def set_runtime_plc_connection(self, connected: bool, error: str = "") -> None:
-        """PLC fault is latched: warn once; no background reconnect or auto exit."""
+        """PLC 고장은 고정(latch)된다. 한 번만 경고하고 백그라운드 재연결이나 자동 종료는 없다."""
         if getattr(self, "_plc_connection_failed", False):
             return
         title = "PLC 통신 끊김"
@@ -5682,11 +5781,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             )
 
     def sync_pm101_power_buttons(self) -> None:
-        """Render successful PLC power *commands* from PBIT/IBIT/SICD/UI.
+        """PBIT/IBIT/SICD/UI에서 성공한 PLC 전원 *명령*을 파워미터 버튼에 표시한다.
 
-        Tk widgets are only touched on the main thread. PM101 measurement
-        communication health is determined separately by the BIT/CBIT checks:
-        an ON button must not be interpreted as a healthy serial connection.
+        Tk 위젯은 메인 스레드에서만 건드린다. PM101 측정 통신 상태는 BIT/CBIT가 따로 판정하므로,
+        ON 버튼을 시리얼 연결 정상으로 해석하면 안 된다.
         """
         revision, states = snapshot_pm101_command_states()
         if revision == getattr(self, "_pm101_ui_power_revision", -1):
@@ -5695,7 +5793,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         for name, label in (("powermeter589", "파워미터 589"),
                             ("powermeter1064", "파워미터 1064")):
             if name not in states:
-                continue  # No confirmed command yet; leave the initial UI state.
+                continue  # 아직 확인된 명령이 없음. 초기 UI 상태를 그대로 둔다.
             button = buttons.get(name)
             if button is None:
                 continue
@@ -5708,8 +5806,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         """완료된 읽기 결과와 응답 지연을 UI에 반영한다."""
         if not self.running:
             return
-        # The PBIT probe and IBIT may write power commands on other threads,
-        # including before the main PLC/status polling starts.
+        # PBIT 확인과 IBIT는 메인 PLC/상태 폴링 시작 전을 포함해
+        # 다른 스레드에서 전원 명령을 쓸 수 있다.
         self.sync_pm101_power_buttons()
         try:
             data, settings, error, received_at = self._status_results.get_nowait()
@@ -5740,9 +5838,9 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                                           or entry in self.vapor_fog_current_boxes.values()))):
                         entry.set_value(value)
                 self._vapor_settings_loaded = True
-            # Keep sensor/CBIT/ACM cache updates at their existing acquisition
-            # rate. Only expensive, mostly static Tk text/label refreshes are
-            # throttled to 500 ms. PM101/transmittance still redraw at 100 ms.
+            # 센서/CBIT/ACM 캐시 갱신은 기존 취득 주기를 유지한다.
+            # 비용이 큰, 대부분 정적인 Tk 글자/라벨 갱신만 500ms로 제한한다.
+            # PM101/투과율은 여전히 100ms마다 다시 그린다.
             refresh_slow = now >= getattr(self, '_next_slow_ui_refresh', 0.0)
             if refresh_slow:
                 self._next_slow_ui_refresh = now + 0.5
@@ -5902,11 +6000,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
 
     def read_status_from_device(self, controller=None, *, raise_on_error=False,
                                 groups=None) -> dict[str, object]:
-        """Merge scheduled 100/200/500-ms reads into one consistent status cache.
+        """100/200/500ms 주기 읽기를 하나의 일관된 상태 캐시로 합친다.
 
-        groups=None retains the original full-read behavior for individual calls,
-        initial reads and diagnostics. This is never called from the Tk thread
-        during background polling.
+        groups=None이면 개별 호출·초기 읽기·진단용으로 기존처럼 전체를 읽는다.
+        백그라운드 폴링 중에는 Tk 스레드에서 호출하지 않는다.
         """
         plc = controller or self.plc_controller
         requested = frozenset(("fast", "medium", "slow") if groups is None else groups)
@@ -5916,11 +6013,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
             values = self._last_plc_values.copy()
             try:
                 if "fast" in requested:
-                    # 100ms PLC status read; PM101 serial readings are already mW.
-                    # Publish only new, valid samples as scaled DINT integers:
-                    #   0.132 mW -> 132 in D3060/D3061 (589nm)
-                    #   1.234 mW -> 1234 in D3062/D3063 (1064nm)
-                    # Never publish stale/OFF samples, or write floats/REAL words.
+                    # 100ms PLC 상태 읽기. PM101 시리얼 값은 이미 mW 단위다.
+                    # 새롭고 유효한 샘플만 스케일된 DINT 정수로 PLC에 쓴다:
+                    # 0.132 mW -> 132 를 D3060/D3061에 (589nm)
+                    # 1.234 mW -> 1234 를 D3062/D3063에 (1064nm)
+                    # 오래됐거나 OFF인 샘플, 실수(REAL) 값은 쓰지 않는다.
                     serial_manager = getattr(self, "pm101_manager", None)
                     last_written = getattr(self, "_pm101_plc_written_at", None)
                     if last_written is None:
@@ -5940,10 +6037,10 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                                 plc.write_int32(device, plc_value)
                                 last_written[laser_name] = measured_at
                         elif serial_manager is not None:
-                            # No COM port: do not put a guessed value on the PLC.
+                            # COM 포트 없음: 추측값을 PLC에 쓰지 않는다.
                             meter_raw[laser_name] = 0.0
                         else:
-                            # Legacy fixture: no serial manager was supplied.
+                            # 예전 시험 환경: 시리얼 관리자가 주어지지 않음.
                             meter_raw[laser_name] = plc.read_int32(device)
                     values.update({
                         f"vapor_{laser_name}_measurement": value
@@ -5952,8 +6049,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                     values["_cbit_power_meter_raw"] = (
                         meter_raw["laser589"], meter_raw["laser1064"]
                     )
-                    # CBIT never sends *TST?. ON: fresh serial measurement;
-                    # OFF: last PBIT/IBIT test result. No new serial or PLC I/O.
+                    # CBIT는 *TST?를 보내지 않는다. ON: 최신 시리얼 측정값,
+                    # OFF: 마지막 PBIT/IBIT 결과. 새 시리얼/PLC 입출력 없음.
                     values["_cbit_power_meter_health"] = tuple(
                         bool(serial_manager.cbit_healthy(name))
                         if serial_manager is not None and serial_manager.is_configured(name)
@@ -6033,7 +6130,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 if raise_on_error:
                     raise
             else:
-                # Do not expose half-written snapshots if a group read fails.
+                # 한 그룹 읽기가 실패하면 반쯤 갱신된 스냅샷을 내보내지 않는다.
                 self._last_plc_values = values
                 self._plc_read_error_reported = False
         values = self._last_plc_values.copy()
@@ -6045,16 +6142,13 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         }
 
     def effective_vapor_transmittance(self, live_percent: float) -> float:
-        """Only during external firing STATIC hold the last measured percent.
-
-        DYNAMIC and READY both display fresh measured transmittance.
-        """
+        """외부 발사 STATIC 중에만 마지막 측정 투과율을 유지해 보여준다. DYNAMIC/READY는 실시간 값."""
         if self._oce_aerosol_held_percent is not None:
             return self._oce_aerosol_held_percent
         return live_percent
 
     def update_status_ui(self, data: dict[str, object], *, refresh_slow: bool = True) -> None:
-        """100ms power meter display and 500ms slower temperature/RPM widgets."""
+        """상태 화면 갱신: 파워미터는 100ms, 온도/RPM 등 느린 위젯은 500ms."""
         self.update_operation_indicators()
 
         measurement_key = (
@@ -6074,14 +6168,14 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                     f"{sample:.3f}" if sample is not None else "--"
                 )
             else:
-                # D3060/D3062 are raw PLC values, NOT PM101 mW. Never label
-                # them as mW when the serial COM port is not configured.
+                # D3060/D3062는 PLC 원시값이지 PM101 mW가 아니다. 시리얼 COM 포트가
+                # 설정되지 않았으면 mW로 표시하지 않는다.
                 self.vapor_powermeter_current_boxes[laser].set_value("--")
             has_serial = serial_manager is not None and serial_manager.is_configured(laser)
             percent = transmittance if laser == self.selected_vapor_laser else self.calculate_vapor_transmittance(current, laser)
-            # The last feedback percent is captured only on STATIC entry.
-            # Keep it visible even when a PM101 port is temporarily
-            # unavailable; the normal live display still requires serial data.
+            # 마지막 피드백 퍼센트는 STATIC 진입 때만 캡처한다.
+            # PM101 포트를 잠시 쓸 수 없어도 계속 보여준다.
+            # 일반 실시간 표시는 여전히 시리얼 데이터가 필요하다.
             held_selected = (laser == self.selected_vapor_laser
                              and getattr(self, "_oce_aerosol_held_percent", None) is not None)
             self.vapor_transmittance_current_boxes[laser].set_value(
@@ -6150,6 +6244,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                         label._last_rpm_text = text
 
     def start_system(self) -> None:
+        """난류 운전 START(선택된 시스템의 히터·칠러 운전과 FAN 시작). 비상정지 중이면 무시."""
         if getattr(self, "_oce_emergency_stop_active", False):
             self.sync_system_running_state()
             return
@@ -6214,6 +6309,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.update_operation_indicators()
 
     def stop_system(self) -> None:
+        """난류 운전 STOP(순환 취소, 히터·칠러·FAN 정지). 튜닝 중이면 튜닝을 정지한다."""
         if getattr(self, "_heater_tune_active", False):
             self._heater_tune_stop(reason="난류 STOP 버튼")
             return
@@ -6242,14 +6338,15 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.update_operation_indicators()
 
     def on_close(self) -> None:
+        """창 닫기(X): 모든 출력 OFF 후 PLC 연결을 끊고 종료한다. OFF 실패 시 경고 후 다시 X를 누르면 닫힌다."""
         if getattr(self, "_heater_tune_active", False):
             self._heater_tune_active = False
             self._heater_tune_session += 1
             self._heater_tune_cancel_jobs()
             self._heater_tune_progress_popup(False)
         if self._closing:
-            # A failed OFF attempt is not retried. The second manual X click
-            # explicitly closes the UI after the user has seen the warning.
+            # 실패한 OFF 시도는 재시도하지 않는다. 사용자가 경고를 본 뒤
+            # X를 두 번째로 누르면 UI를 명시적으로 닫는다.
             if getattr(self, "_shutdown_failed", False):
                 heartbeat = getattr(self, "_plc_heartbeat", None)
                 if heartbeat is not None:
@@ -6333,8 +6430,8 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._disable_shutdown_controls(self)
         self._shutdown_off_devices = tuple(dict.fromkeys(off_devices))
         if not getattr(self, "_plc_ever_connected", True):
-            # Startup Open never succeeded: no user-operated outputs to stop.
-            # Trying a PLC Open here caused the endless error/retry loop.
+            # 시작 시 Open이 한 번도 성공하지 않음: 정지할 운전 출력이 없다.
+            # 여기서 PLC Open을 시도하면 오류/재시도 무한 반복이 생겼다.
             print("[종료] PLC 초기 연결 실패: 연결/전체 OFF 재시도 생략", flush=True)
             heartbeat = getattr(self, "_plc_heartbeat", None)
             if heartbeat is not None:
@@ -6344,6 +6441,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._retry_shutdown()
 
     def _disable_shutdown_controls(self, widget) -> None:
+        """종료 중 모든 하위 위젯을 비활성화한다."""
         for child in widget.winfo_children():
             self._disable_shutdown_controls(child)
             try:
@@ -6352,6 +6450,7 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 pass  # Frame/Label 등 state 옵션이 없는 위젯.
 
     def _retry_shutdown(self) -> None:
+        """이전 PLC 스레드 정리가 끝나면 종료 작업(출력 OFF)을 다시 등록한다."""
         # 이전 COM 소유 스레드가 정리 중이면 UI를 막지 않고 다시 확인한다.
         owner = self.plc_controller._owner_thread
         if (self._shutdown_future is not None and owner is not None
@@ -6366,13 +6465,14 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self.after(100, self._poll_shutdown)
 
     def _poll_shutdown(self) -> None:
+        """종료 작업 완료를 100ms마다 확인하고, 끝나면 창을 닫는다."""
         future = self._shutdown_future
         if future.done():
             try:
                 future.result()
             except Exception as error:
-                # One warning only; NO reconnection or automatic shutdown retry.
-                # User decides whether to close the UI despite uncertain outputs.
+                # 경고는 한 번만. 재연결이나 자동 종료 재시도 없음.
+                # 출력 상태가 불확실해도 UI를 닫을지는 사용자가 결정한다.
                 self._shutdown_failed = True
                 messagebox.showerror(
                     "종료 오류",
