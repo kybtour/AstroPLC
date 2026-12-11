@@ -1,12 +1,21 @@
+"""수증기(FOG) 투과율 자동제어 계산기. 장비 입출력은 하지 않고 다음 FOG 듀티만 계산한다.
+
+10초 평균 투과율과 목표값의 오차 크기에 따라 FOG 합계 듀티를 0.2~1.2%p씩 단계 조절한다.
+오차 = 실측 - 목표. 양수면 투과율이 높으니 FOG를 늘리고, 음수면 줄인다.
+변경 뒤에는 10초 관찰하고, 이미 목표 쪽으로 빠르게 움직이면 추가 조절을 하지 않는다.
+26.12.11 수정: 시작 시 응답 확인 전 증가 제한(와인드업 방지), 안정화 시 FOG2 초기값 학습.
+"""
+
 from dataclasses import dataclass
 import math
 
 
 @dataclass(frozen=True)
 class VaporControlConfig:
+    """수증기 자동제어 설정값. 단위는 모두 %(투과율 %p 또는 듀티 %p)와 초."""
     interval_sec: float = 10.0
-    tolerance_percent: float = 1.5  # optical percent points
-    # Optical-error bands and aggregate FOG duty changes in percentage points.
+    tolerance_percent: float = 1.5  # 투과율 %p
+    # 투과율 오차 구간(%p)과 그에 대응하는 FOG 합계 듀티 변경량(%p).
     step_small_error_percent: float = 2.0
     step_medium_error_percent: float = 4.0
     step_large_error_percent: float = 7.0
@@ -15,8 +24,8 @@ class VaporControlConfig:
     step_large_duty_percent: float = 0.8
     step_far_duty_percent: float = 1.2
     observe_after_change_sec: float = 10.0
-    # If transmission is ALREADY moving toward target faster than this,
-    # avoid adding more fog (above target) or removing more (below target).
+    # 투과율이 *이미* 이 속도 이상으로 목표 쪽으로 움직이고 있으면,
+    # FOG를 더 늘리거나(목표보다 높을 때) 더 줄이지(낮을 때) 않는다.
     moving_toward_target_rate_percent_per_sec: float = 0.12
     min_percent: float = 0.0
     max_percent: float = 100.0
@@ -43,13 +52,15 @@ class VaporControlConfig:
 
 
 class VaporControl:
-    """Calculate FOG duty commands; no equipment I/O takes place here."""
+    """FOG 듀티 명령을 계산한다. 여기서는 장비 입출력을 하지 않는다."""
 
     def __init__(self, config=None):
+        """설정을 받아(없으면 기본값) 상태를 초기화한다."""
         self.config = config or VaporControlConfig()
         self.reset()
 
     def reset(self):
+        """제어 상태를 모두 초기화한다(새 Start 또는 목표 변경 시)."""
         self._last_target = None
         self._last_fog_ids = None
         self._last_commanded_fog = None
@@ -75,7 +86,7 @@ class VaporControl:
         self._step_rate = 0.0
         self._step_change = 0.0
         self._step_requested = 0.0
-        # Legacy diagnostics exposed by the UI: always disabled in step mode.
+        # UI가 표시하는 예전 진단값. 단계 제어 방식에서는 항상 비활성.
         self._near_lead_projected = None
         self._near_lead_rate = 0.0
         self._near_lead_action = ''
@@ -84,6 +95,7 @@ class VaporControl:
 
     @staticmethod
     def _finite(value, name):
+        """숫자로 바꾸고 유한수인지 검사한다. 아니면 ValueError."""
         try:
             result = float(value)
         except (TypeError, ValueError, OverflowError) as exc:
@@ -94,9 +106,11 @@ class VaporControl:
 
     @staticmethod
     def _clamp(value, low, high):
+        """value를 [low, high] 범위로 자른다."""
         return max(low, min(high, value))
 
     def _step_size(self, abs_error):
+        """오차 절대값(%p)에 따른 FOG 합계 듀티 변경량(%p). 허용 오차 이내면 0."""
         cfg = self.config
         if abs_error <= cfg.tolerance_percent:
             return 0.0
@@ -109,10 +123,10 @@ class VaporControl:
         return cfg.step_far_duty_percent
 
     def _allocate(self, fog, duty_change):
-        """Distribute an aggregate +/-0.1%-quantized step across ON FOGs.
+        """FOG 합계 변경량(0.1% 단위)을 ON 상태인 FOG들에 나눠 배분한다.
 
-        Never change an OFF FOG or create a larger aggregate change by
-        separately rounding each channel. Preserve manual duty imbalance.
+        OFF인 FOG는 건드리지 않고, 채널별 반올림 때문에 합계 변경량이 커지지 않게 한다.
+        수동으로 맞춰 둔 FOG 간 듀티 차이는 유지한다(0.1%씩 덜 움직인 FOG부터 배분).
         """
         cfg = self.config
         values = {no: round(percent * 10) for no, percent in fog.items()}
@@ -155,6 +169,10 @@ class VaporControl:
 
     def calculate(self, *, target, measured, fog_percent, elapsed_sec=None,
                   laser=None):
+        """한 제어 주기(10초)마다 호출: 새 FOG 듀티와 오차를 계산하고, 안정화 여부를 추적한다.
+
+        반환: (새 FOG 듀티 사전, 투과율 오차 %p).
+        """
         new_fog, error = self._calculate_step(
             target=target, measured=measured, fog_percent=fog_percent,
             elapsed_sec=elapsed_sec, laser=laser)
@@ -165,11 +183,10 @@ class VaporControl:
 
     def _calculate_step(self, *, target, measured, fog_percent, elapsed_sec=None,
                         laser=None):
-        """Return (new active-FOG duties, actual transmittance error).
+        """(새 FOG 듀티, 실제 투과율 오차)를 돌려준다.
 
-        Called once after a full 10-second feedback sample window. ``laser``
-        is kept for the existing caller; both laser channels use the same
-        simple step algorithm, selected by the surrounding UI's ON logic.
+        10초 피드백 측정 구간이 끝날 때마다 한 번 호출된다. laser 인자는 기존 호출부 호환용이며,
+        두 레이저 채널 모두 같은 단계 조절 알고리즘을 쓴다(어느 레이저인지는 UI의 ON 로직이 정함).
         """
         cfg = self.config
         target = self._finite(target, '설정 투과율')
@@ -189,10 +206,10 @@ class VaporControl:
               else self._finite(elapsed_sec, '제어 주기'))
         if dt <= 0.0:
             raise ValueError('제어 주기는 0초보다 커야 합니다.')
-        # Controller is polled every 10s; cap anomalously long time gaps so a
-        # GUI stall cannot falsely count an entire observation as completed.
+        # 10초마다 호출된다. 비정상적으로 긴 시간 간격은 상한을 둬서
+        # 화면 멈춤 때문에 관찰 시간이 통째로 지난 것으로 잘못 계산되지 않게 한다.
         dt = min(dt, cfg.interval_sec * 2.0)
-        error = measured - target  # positive => MORE FOG => transmission lower
+        error = measured - target  # 양수 => FOG를 늘려야 함 => 투과율이 낮아짐
         fog_ids = tuple(sorted(fog))
         changed_external = (self._last_commanded_fog is not None and
                             (set(fog) != set(self._last_commanded_fog) or
@@ -209,8 +226,8 @@ class VaporControl:
         self._step_change = 0.0
         self._step_requested = 0.0
         if reanchor:
-            # A manual setpoint edit, laser/FOG selection change, or new PID
-            # run restarts observation instead of trusting old commands.
+            # 목표값 수동 변경, 레이저/FOG 선택 변경, 새 자동제어 시작이면
+            # 예전 명령을 믿지 않고 관찰을 처음부터 다시 시작한다.
             self._observe_remaining_sec = 0.0
             ##### 수정 26.12.11 ###
             # 앵커 재설정: 현재 듀티를 '초기 듀티'로, 현재 투과율을 기준으로 기록.
@@ -238,8 +255,8 @@ class VaporControl:
             self._settle_remaining_sec = cfg.response_settle_sec
         ##### 수정 26.12.11 끝 ###
 
-        # A change is applied to the NEXT PWM period. We don't alter duty in
-        # the deadband, regardless of prediction or trend.
+        # 변경은 *다음* PWM 주기에 적용된다. 허용 오차(불감대) 안에서는
+        # 예측이나 추세와 관계없이 듀티를 바꾸지 않는다.
         step = self._step_size(abs(error))
         ##### 수정 26.12.11 ###
         # --- 증가 요청(error>0)에 대한 시작 보호 ---
@@ -278,8 +295,8 @@ class VaporControl:
         elif (previous_mean is not None and
               error * self._step_rate < 0.0 and
               abs(self._step_rate) >= cfg.moving_toward_target_rate_percent_per_sec):
-            # Opposite signs => measurement is moving toward the target.
-            # Avoid an additional same-direction command while it is moving.
+            # 부호가 반대 => 측정값이 목표 쪽으로 움직이는 중.
+            # 움직이는 동안에는 같은 방향 명령을 추가하지 않는다.
             self._step_state = '추세 관찰 중'
             self._step_reason = '이미 목표 방향으로 빠르게 이동 중'
         else:

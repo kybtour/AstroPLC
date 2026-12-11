@@ -1,7 +1,7 @@
-"""A separate, stop-triggered CSV for vapor/FOG feedback diagnosis.
+"""수증기/FOG 피드백 진단용 분석 CSV. 정지 시점에 저장한다.
 
-The entire capture is held in RAM while recording.  Only an explicit Record
-Stop saves a file.  This is separate from the manual USB graph CSV export.
+기록 중에는 모든 행을 RAM에 보관하고, 기록 정지(26.12.11부터는 수증기 Stop 포함) 때만 파일로 저장한다.
+수동 USB 그래프 CSV 내보내기와는 별개다. 기본 저장 폴더는 프로그램 폴더의 analysis_logs.
 """
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def build_log_stem(rows) -> str:
 
 
 class VaporAnalysisCapture:
-    """Collect rows on the Tk/UI thread, export an immutable snapshot later."""
+    """분석 로그 행을 Tk/UI 스레드에서 모으고, 나중에 고정 스냅샷으로 내보낸다."""
 
     def __init__(self) -> None:
         self.rows: list[dict[str, object]] = []
@@ -74,6 +74,7 @@ class VaporAnalysisCapture:
         self.controls = 0
 
     def append(self, kind: str, elapsed: float, *, values: dict | None = None) -> None:
+        """행 하나를 추가한다. kind는 '측정', '제어판단', '정지' 등 기록구분. ANALYSIS_COLUMNS에 없는 키는 버린다."""
         entry = {
             "시각": datetime.now().astimezone().isoformat(timespec="milliseconds"),
             "경과시간(sec)": f"{elapsed:.3f}",
@@ -89,11 +90,12 @@ class VaporAnalysisCapture:
             self.controls += 1
 
     def snapshot(self) -> tuple[dict, ...]:
+        """현재 행 전체의 복사본(백그라운드 저장용)."""
         return tuple(dict(row) for row in self.rows)
 
     @staticmethod
     def default_folder() -> Path:
-        """Use the executable folder for portable builds, otherwise source folder."""
+        """EXE 빌드면 실행 파일 폴더, 아니면 소스 폴더 아래 analysis_logs."""
         if getattr(sys, "frozen", False):
             return Path(sys.executable).resolve().parent / "analysis_logs"
         return Path(__file__).resolve().parent / "analysis_logs"
@@ -103,7 +105,7 @@ class VaporAnalysisCapture:
     def save(cls, rows: tuple[dict, ...], folder: Path | None = None,
              stem: str | None = None) -> Path:
     ##### 수정 26.12.11 끝 ###
-        """Use an exclusive filename, never overwrite an earlier test run."""
+        """배타적 파일 이름으로 저장한다. 이전 시험 기록을 절대 덮어쓰지 않는다(같은 이름이면 _1, _2… 붙임)."""
         if not rows:
             raise ValueError("저장할 분석 데이터가 없습니다.")
         directory = cls.default_folder() if folder is None else Path(folder)
