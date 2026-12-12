@@ -1,4 +1,4 @@
-"""대기환경 모사장비 메인 제어 프로그램 (Tkinter HMI, v3.4).
+"""대기환경 모사장비 메인 제어 프로그램 (Tkinter HMI, v3.7 FOG1,3 부스터).
 
 구성:
 - 상단 상수: 실행 모드(ENABLE_PLC, ENABLE_OCE_COMM, DEBUG_MODE), 화면 갱신 주기, PLC 주소표

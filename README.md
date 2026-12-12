@@ -1,5 +1,13 @@
 # AstroPLC (대기환경 모사장비)
 - original/        : 2026-12-11 수정 전 원본 소스
-- modified/        : 2026-12-11 수정본 (vapor_control, vapor_analysis, 메인 컨트롤러). 수정 구간은 `##### 수정 26.12.11 ###` 로 표시
+- modified/        : 수정본 (vapor_control, vapor_analysis, 메인 컨트롤러). 수정 구간은 `##### 수정 26.12.11 ###`, `##### 수정 26.12.12 ###` 등 날짜로 표시
+  - 메인 파일 이름 규칙: `Turbulence_controller_v<버전>_<간단 수정내용>.py`. 수정할 때마다 버전을 0.1씩 올린다.
+  - 현재: `Turbulence_controller_v3.7_FOG1,3 부스터.py` (한글 주석, FOG2 3분 재학습, FOG1·3 부스트 시작)
+  - 실행은 파일명과 무관(ui_async가 실행 중인 파일 자체를 읽음). 단, PyInstaller EXE 빌드 시에는
+    메인 파일을 `Turbulence_controller.py`로 복사해 `--add-data "Turbulence_controller.py;."`로 넣어야 한다.
 - field_settings/  : 현장 설정값 (setparameter_*.csv, turbulence_pattern.dat, heater_pid_settings.dat)
 - logs/            : 수증기 실험 분석 로그
+
+## 버전 이력
+- v3.4: 원본 (original/)
+- v3.7 FOG1,3 부스터 (2026-12-12): 전체 한글 주석, FOG2 초기값 3분 간격 재학습, 화면 Start 시 FOG1·3 부스트
