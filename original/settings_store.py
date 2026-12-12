@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # [2026-11-20 2차 수정본] 변경 이력
 # 내용: 난류+PID 통합 CSV, 수증기 CSV, FOG2 보간
-# 행 번호는 이 파일의 최종본 기준 (함수 전체 구간).
+# 행 번호는 2차 수정 당시 기준이며 현재 파일과 맞지 않음. 함수 이름으로 찾을 것. (26.12.11 주석 정리)
 # 1차 수정본을 기반으로 하며 기존 PLC 주소/안전 인터록은 변경하지 않음.
 # - read_pattern: 53~58행
 # - write_pattern: 61~68행
@@ -31,6 +31,10 @@ DEFAULT_VAPOR = {'PM101_589': 'COM5', 'PM101_1064': 'COM6',
 
 
 def _atomic_csv(path, rows):
+    """CSV를 임시 파일(.tmp)에 먼저 쓴 뒤 교체해, 저장 중 전원이 끊겨도 기존 파일이 깨지지 않게 한다.
+
+    항상 UTF-8(BOM 포함, 엑셀 호환)으로 저장한다.
+    """
     path = Path(path)
     temp = path.with_name(path.name + '.tmp')
     with temp.open('w', encoding='utf-8-sig', newline='') as out:
@@ -75,10 +79,12 @@ def _read_csv(path):
 
 
 def read_turbulence(path):
+    """난류 설정 CSV(setparameter_turbulence.csv)의 모든 행을 그대로 읽는다."""
     return _read_csv(path)
 
 
 def read_pattern(path):
+    """난류 설정 CSV에서 '난류패턴' 행만 골라, 구분 열을 뺀 CSV 문자열로 돌려준다."""
     # 각 난류패턴 항목을 개별 CSV 열로 저장해 엑셀 편집을 쉽게 한다.
     rows = [row[1:] for row in _read_csv(path) if row and row[0] == '난류패턴']
     buf = io.StringIO(newline='')
@@ -87,6 +93,7 @@ def read_pattern(path):
 
 
 def write_pattern(path, content):
+    """난류패턴 행 전체를 content(CSV 문자열)로 교체하고, 히터PID 등 나머지 행은 그대로 유지해 저장한다."""
     with _LOCK:
         existing = _read_csv(path)
         remaining = [row for row in existing if row and row[0] != '난류패턴']
@@ -97,6 +104,10 @@ def write_pattern(path, content):
 
 
 def read_pid_dat(path, systems=(1, 2), keys=()):
+    """난류 설정 CSV의 '히터PID' 행을 읽어 {히터번호: {구간: {'P','I','D': 값}}} 형태로 돌려준다.
+
+    값마다 pid_dint_words로 PLC 범위 검사를 하며, 형식이 틀리면 ValueError를 낸다.
+    """
     from heater_tuning_runtime import pid_dint_words
     data = {str(h): {key: {g: '' for g in 'PID'} for key in keys} for h in systems}
     for row in _read_csv(path):
@@ -115,6 +126,7 @@ def read_pid_dat(path, systems=(1, 2), keys=()):
 
 
 def write_pid_dat(path, values, systems=(1, 2), keys=()):
+    """히터 PID 값을 검사한 뒤 '히터PID' 행만 새로 써서 난류 설정 CSV에 저장한다(다른 행은 유지)."""
     from heater_tuning_runtime import pid_dint_words
     with _LOCK:
         existing = [row for row in _read_csv(path)
@@ -131,6 +143,11 @@ def write_pid_dat(path, values, systems=(1, 2), keys=()):
 
 
 def load_vapor(path):
+    """수증기 설정 CSV를 읽어 (설정값 사전, FOG2 초기값 표)를 돌려준다.
+
+    '설정' 행은 파워미터 포트·기준값 등이고, 'FOG2초기값' 행은 (목표투과율 %, FOG2 초기출력 %) 쌍이다.
+    표가 비어 있으면 DEFAULT_FOG2_TABLE을 쓴다.
+    """
     values = DEFAULT_VAPOR.copy()
     table = []
     for row in _read_csv(path):
@@ -147,6 +164,10 @@ def load_vapor(path):
 
 
 def validate_fog2_table(table):
+    """FOG2 초기값 표를 검사하고 목표투과율 내림차순으로 정렬해 돌려준다.
+
+    두 점 이상, 투과율 중복 없음, 모든 값 0~100% 범위여야 한다.
+    """
     if len(table) < 2:
         raise ValueError('FOG2 초기값은 두 점 이상 필요합니다.')
     entries = sorted(((float(target), float(duty)) for target, duty in table), reverse=True)
@@ -175,6 +196,7 @@ def fog2_initial_duty(target, table):
 
 
 def save_vapor(path, updates=None, table=None):
+    """수증기 설정 CSV를 저장한다. updates는 '설정' 항목 덮어쓰기, table은 FOG2 초기값 표 교체(없으면 기존 표 유지)."""
     with _LOCK:
         settings, original = load_vapor(path)
         if updates:

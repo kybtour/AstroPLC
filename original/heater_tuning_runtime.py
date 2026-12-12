@@ -1,7 +1,10 @@
-"""Heater PID settings/apply, tuning commands and turbulence patterns.
+"""히터 PID 설정 저장·PLC 적용, 히터 오토튜닝 명령, 튜닝 중 난류패턴 운전.
 
-PID PLC encoding: P * 10, I/D * 1, all as signed DINT32 (low WORD first).
-The PLC data type must be confirmed against the actual ladder program.
+PID의 PLC 표현: P는 x10, I/D는 x1, 모두 signed DINT32(하위 워드 먼저).
+PLC 데이터 형식은 실제 래더 프로그램과 대조해 확인해야 한다.
+
+PLC 주소: 튜닝 시작 M1805/M1825, 정지 M1815/M1835, PID 적용 M132/M142,
+튜닝 진행 중 M130/M131, 게인 D3310~D3315(히터1) / D4310~D4315(히터2).
 """
 from __future__ import annotations
 
@@ -29,11 +32,10 @@ HEATER_TUNE_POLL_MS = 500
 
 
 def pid_scaled_int(gain: str, value: str | float | int) -> int:
-    """Validate a displayed PID number and return its DINT PLC representation.
+    """화면에 표시된 PID 숫자를 검사하고 PLC용 DINT 정수로 바꾼다.
 
     P: 109.2 -> 1092, I: 114 -> 114, D: 19 -> 19.
-    Fractional I/D and P values with more than one decimal cannot be
-    represented exactly in the requested integer scale and are rejected.
+    소수 둘째 자리 이상의 P 값이나 소수가 있는 I/D 값은 정확히 표현할 수 없으므로 거부한다.
     """
     if gain not in ("P", "I", "D"):
         raise ValueError(f"알 수 없는 PID 항목: {gain}")
@@ -55,7 +57,7 @@ def pid_scaled_int(gain: str, value: str | float | int) -> int:
 
 
 def pid_dint_words(gain: str, value: str | float | int) -> tuple[int, int]:
-    """Signed Mitsubishi low/high words for a scaled 32-bit integer PID."""
+    """스케일된 32비트 PID 정수를 미쓰비시 signed 하위/상위 워드 쌍으로 바꾼다."""
     integer = pid_scaled_int(gain, value)
     low, high = integer & 0xFFFF, (integer >> 16) & 0xFFFF
     return (low - 65536 if low >= 32768 else low,
@@ -63,7 +65,10 @@ def pid_dint_words(gain: str, value: str | float | int) -> tuple[int, int]:
 
 
 def read_pid_dat(path: Path, systems=(1, 2), keys=()):
-    """Readable UTF-8 CSV-style .dat; missing file/cells remain blank."""
+    """(구버전) 사람이 읽을 수 있는 UTF-8 CSV 형식 .dat에서 히터 PID를 읽는다. 파일이나 칸이 없으면 빈칸으로 둔다.
+
+    참고: 현재 메인 프로그램은 settings_store.read_pid_dat(통합 CSV)를 쓴다.
+    """
     data = {str(h): {key: {g: "" for g in "PID"} for key in keys} for h in systems}
     if not path.exists():
         return data
@@ -86,6 +91,7 @@ def read_pid_dat(path: Path, systems=(1, 2), keys=()):
 
 
 def write_pid_dat(path: Path, values, systems=(1, 2), keys=()):
+    """(구버전) 히터 PID를 .dat 파일에 저장한다. 현재는 settings_store.write_pid_dat를 쓴다."""
     content = io.StringIO(newline="")
     writer = csv.writer(content, lineterminator="\n")
     writer.writerow(["히터", "구간", "P", "I", "D"])
@@ -102,13 +108,14 @@ def write_pid_dat(path: Path, values, systems=(1, 2), keys=()):
 
 
 class HeaterTuneMixin:
-    """Requires EquipmentUI's existing PLC, FAN, and status methods.
+    """히터 튜닝 기능 믹스인. EquipmentUI의 기존 PLC, FAN, 상태 메서드가 필요하다.
 
-    The UI thread never waits for MX Component I/O. Every PLC operation is
-    serialized by QueuedPLCController's single COM owner thread.
+    UI 스레드는 MX Component 입출력을 기다리지 않는다. 모든 PLC 작업은
+    QueuedPLCController의 단일 COM 스레드에서 순서대로 처리된다.
     """
 
     def _heater_tune_init(self):
+        """튜닝 관련 상태 변수를 초기화한다."""
         self._heater_tune_active = False
         self._heater_tune_session = 0
         self._heater_tune_selected = None
@@ -126,15 +133,15 @@ class HeaterTuneMixin:
         self._heater_pid_last_applied_values = None
 
     def _heater_pid_section_values(self, key):
-        """The settings snapshot must match the last PLC-applied selection."""
+        """구간의 PID 설정 스냅샷. 마지막으로 PLC에 적용한 값과 같은지 비교하는 데 쓴다."""
         return tuple((heater, gain, self.heater_pid_settings[str(heater)][key][gain])
                      for heater in (1, 2) for gain in "PID")
 
     def _heater_pid_apply_for_control_selection(self, section, zone):
-        """Apply PID only when a zone is selected on the turbulence control UI.
+        """난류 제어 화면에서 구간을 선택했을 때만 그 구간의 PID를 PLC에 적용한다.
 
-        Do not call this from the heater-tuning START path. PLC I/O is queued
-        on the existing MX Component owner thread and never blocks Tkinter.
+        히터 튜닝 START 경로에서는 부르지 않는다. PLC 입출력은 기존 MX Component
+        스레드 큐로 보내며 Tkinter를 막지 않는다.
         """
         key = f"{section}-{zone}"
         self._heater_pid_apply_generation += 1
@@ -200,6 +207,7 @@ class HeaterTuneMixin:
         self.after(50, confirm)
 
     def _heater_tune_cancel_jobs(self):
+        """예약된 튜닝 폴링·패턴 타이머를 모두 취소한다."""
         for job in (self._heater_tune_poll_job, *self._heater_tune_jobs.values()):
             if job is not None:
                 try:
@@ -210,6 +218,7 @@ class HeaterTuneMixin:
         self._heater_tune_jobs = {1: None, 2: None}
 
     def _heater_tune_progress_popup(self, visible):
+        """'히터 튜닝 중' 안내 팝업을 띄우거나 닫는다(비모달)."""
         popup = self._heater_tune_popup
         if not visible:
             if popup is not None:
@@ -241,10 +250,11 @@ class HeaterTuneMixin:
         popup.geometry(f"{w}x{h}+{x}+{y}")
         popup.deiconify()
         popup.lift()
-        # Non-modal by design: the red '튜닝 중지' stays usable.
+        # 의도적으로 비모달: 빨간 '튜닝 중지' 버튼을 계속 누를 수 있어야 한다.
         self._heater_tune_popup = popup
 
     def _heater_tune_ready(self):
+        """튜닝을 시작할 수 있는지 검사하고, 안 되면 이유 문자열을 돌려준다."""
         plc = self.plc_controller
         if self._heater_tune_active or (self._heater_tune_stop_future is not None
                                         and not self._heater_tune_stop_future.done()):
@@ -262,6 +272,10 @@ class HeaterTuneMixin:
         return None
 
     def _heater_tune_start(self):
+        """히터 튜닝 시작: 선택 구간의 온도·풍량 설정을 쓰고 칠러·히터 운전과 오토튜닝 START 비트를 켠다.
+
+        PID 값은 시작 전에 제어 화면 구간 선택으로 이미 PLC에 적용돼 있어야 한다.
+        """
         error = self._heater_tune_ready()
         if error:
             messagebox.showwarning("히터 튜닝", error)
@@ -292,9 +306,9 @@ class HeaterTuneMixin:
             for heater in (1, 2):
                 if not self.has_runnable_pattern(heater, key):
                     raise ValueError(f"{heater} 히터 {key}구간 난류패턴 유지시간이 모두 0초입니다.")
-            # Set the actual selected zone's stored heater/chiller temperature
-            # and fan speed presets before starting the pattern. No UI selection
-            # or turbulence_pattern.dat is overwritten by the tuning operation.
+            # 선택한 구간에 저장된 히터/칠러 온도와 FAN 풍량 프리셋을 패턴 시작 전에
+            # PLC에 쓴다. 튜닝 동작은 UI 선택이나 turbulence_pattern.dat를
+            # 덮어쓰지 않는다.
             settings = self.pattern_data["settings"][key]
             heater_temp = ("system1_heating_set", "system2_heating_set")
             for heater, name in enumerate(heater_temp, 1):
@@ -315,9 +329,9 @@ class HeaterTuneMixin:
                 base = int(device[1:])
                 for offset, word in enumerate((raw & 65535, (raw >> 16) & 65535)):
                     plan.append((f"D{base + offset}", word - 65536 if word >= 32768 else word))
-            # PID DINT write and apply occurred on the turbulence zone click.
-            # Tuning START only activates the selected stored fan/temperature
-            # presets, chiller/heaters, and the autotune START bits.
+            # PID DINT 쓰기와 적용은 난류 구간 클릭 시 이미 수행됐다.
+            # 튜닝 START는 저장된 FAN/온도 프리셋, 칠러/히터 운전,
+            # 오토튜닝 START 비트만 켠다.
             plan.extend((("M1745", 1), ("M1005", 1), ("M1025", 1)))
             plan.extend([(HEATER_PID_START[h], 1) for h in (1, 2)])
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
@@ -340,6 +354,7 @@ class HeaterTuneMixin:
         self._heater_tune_wait(future, session, self._heater_tune_start_confirmed)
 
     def _heater_tune_wait(self, future, session, callback, *, failed=None):
+        """PLC Future가 끝나면 UI 스레드에서 callback(session)을 호출한다. 실패하면 failed 또는 비상 정지."""
         def check():
             if self._closing or session != self._heater_tune_session:
                 return
@@ -358,6 +373,7 @@ class HeaterTuneMixin:
         self.after(50, check)
 
     def _heater_tune_start_confirmed(self, session):
+        """시작 명령이 PLC에 써진 뒤: 운전 상태 표시, 히터별 난류패턴 실행, 튜닝 상태 폴링을 시작한다."""
         if not self._heater_tune_active or session != self._heater_tune_session:
             return
         if getattr(self, "_oce_emergency_stop_active", False):
@@ -373,6 +389,7 @@ class HeaterTuneMixin:
         self._heater_tune_poll(session)
 
     def _heater_tune_pattern_stage(self, heater, start_stage, session):
+        """튜닝 중 난류패턴 단계를 하나 실행하고, 유지시간 뒤 다음 단계를 예약한다(유지시간 0인 단계는 건너뜀)."""
         if not self._heater_tune_active or self._closing or session != self._heater_tune_session:
             return
         if getattr(self, "_oce_emergency_stop_active", False):
@@ -413,6 +430,7 @@ class HeaterTuneMixin:
         self._heater_tune_wait(future, session, applied)
 
     def _heater_tune_poll(self, session):
+        """M130/M131(튜닝 진행) 비트를 0.5초마다 읽는다. 두 히터 모두 1을 거쳐 0이 되면 완료, 18초 안에 시작 확인이 없으면 비상 정지."""
         if not self._heater_tune_active or self._closing or session != self._heater_tune_session:
             return
         if getattr(self, "_oce_emergency_stop_active", False):
@@ -461,10 +479,11 @@ class HeaterTuneMixin:
         self._heater_tune_wait(future, session, updated)
 
     def _heater_tune_stop(self, *, reason="사용자 중지", emergency=False, completed=False):
+        """튜닝 정지: (완료가 아니면) 튜닝 STOP, 모든 FAN OFF, 히터·칠러 정지 명령을 쓴다."""
         if not self._heater_tune_active and not self._heater_tune_wrote_run:
             return
         self._heater_tune_active = False
-        self._heater_tune_session += 1  # invalidate pending callbacks
+        self._heater_tune_session += 1  # 대기 중인 콜백 무효화
         session = self._heater_tune_session
         self._heater_tune_cancel_jobs()
         self._heater_tune_progress_popup(False)

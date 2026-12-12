@@ -1,3 +1,11 @@
+"""미쓰비시 MX Component(ActUtlType COM 객체)를 통한 PLC 통신 계층.
+
+- PLCController: 디바이스(M 비트, D 워드) 읽기/쓰기, DINT(2워드) 변환, 블록 읽기.
+  비상정지·IBIT·종료준비 중에는 EMERGENCY_ON_COMMAND_ADDRESSES의 ON(=1) 쓰기를 거부한다.
+- QueuedPLCController: UI용. COM 생성과 모든 호출을 전용 스레드 1개에서 순서대로 처리한다.
+- PM101 파워미터 전원 명령 상태 추적(실제 전원 피드백이 아닌 '마지막 성공 명령' 기준).
+"""
+
 from __future__ import annotations
 
 from concurrent.futures import Future
@@ -13,10 +21,10 @@ class PLCError(RuntimeError):
     """MX Component 연결 또는 디바이스 처리 실패."""
 
 
-# A successful ON/OFF pulse is the best available power *command* state.
-# These command bits are not physical power readback. Keep this small,
-# thread-safe tracker shared between the PBIT probe, main queued PLC owner,
-# SICD, and IBIT. Never read M command pulses as persistent output states.
+# ON/OFF 펄스 쓰기가 성공한 것이 현재 알 수 있는 최선의 전원 *명령* 상태다.
+# 이 명령 비트는 실제 전원 피드백이 아니다. PBIT 점검, 메인 PLC 큐,
+# SICD, IBIT가 함께 쓰는 작고 스레드 안전한 추적기로 유지한다.
+# M 명령 펄스를 지속 출력 상태로 읽지 말 것.
 _PM101_POWER_PULSES = {
     "M1645": ("powermeter589", True),
     "M1655": ("powermeter589", False),
@@ -29,13 +37,13 @@ _pm101_command_states: dict[str, bool] = {}
 
 
 def snapshot_pm101_command_states() -> tuple[int, dict[str, bool]]:
-    """Only completed PLC writes; safe to poll from the Tk main thread."""
+    """완료된 PLC 쓰기 기준의 (리비전, 파워미터 전원 명령 상태)를 돌려준다. Tk 메인 스레드에서 주기적으로 불러도 안전하다."""
     with _pm101_command_lock:
         return _pm101_command_revision, dict(_pm101_command_states)
 
 
 def reset_pm101_command_states() -> None:
-    """Start each new EquipmentUI session without a stale power indication."""
+    """새 EquipmentUI 세션을 시작할 때 이전 전원 표시가 남지 않게 초기화한다."""
     global _pm101_command_revision
     with _pm101_command_lock:
         _pm101_command_states.clear()
@@ -43,10 +51,10 @@ def reset_pm101_command_states() -> None:
 
 
 def confirm_pm101_power_off() -> None:
-    """M201 emergency acknowledgement confirms both outputs de-energized.
+    """M201 비상정지 확인 응답은 두 파워미터 출력이 모두 꺼졌음을 뜻한다.
 
-    Do not let an older ON pulse resurface on the next periodic UI refresh.
-    The next successful ON command can update the buttons again.
+    다음 주기 UI 갱신 때 예전 ON 펄스가 다시 나타나지 않게 OFF로 기록한다.
+    다음 ON 명령이 성공하면 버튼 표시가 다시 갱신된다.
     """
     global _pm101_command_revision
     with _pm101_command_lock:
@@ -56,7 +64,7 @@ def confirm_pm101_power_off() -> None:
 
 
 def _record_pm101_command(device: str, value: int) -> None:
-    """Ignore 0-value pulse clears and failed PLC writes."""
+    """PM101 전원 ON/OFF 펄스(M1645/M1655/M1665/M1675)에 1을 쓴 경우만 명령 상태로 기록한다. 0 쓰기(펄스 해제)와 실패한 쓰기는 무시한다."""
     global _pm101_command_revision
     if int(value) != 1:
         return
@@ -78,6 +86,10 @@ EMERGENCY_ON_COMMAND_ADDRESSES = frozenset(
 
 
 class PLCController:
+    """MX Component 단일 연결. 모든 COM 호출은 이 객체를 만든 스레드에서 해야 한다.
+
+    test_mode=True면 실제 PLC 없이 메모리 사전(_test_devices)으로 동작한다.
+    """
     def __init__(
         self,
         logical_station_number: int = 0,
@@ -100,9 +112,9 @@ class PLCController:
         # CBIT 자체점검 중지 조건: 명령 유지가 아닌 실제 PBIT/IBIT 실행 구간.
         self._pbit_test_running = Event()
         self._ibit_test_running = Event()
-        # Pause CBIT through the full diagnostic and until a new, complete
-        # post-IBIT status snapshot is available. Never publish transient
-        # PM101 power cycling or expired sensor snapshots as actual failures.
+        # 진단 전체 구간과, IBIT 뒤 새로운 완전한 상태 스냅샷이 나올 때까지 CBIT를 멈춘다.
+        # PM101 전원 재투입 중의 일시값이나 만료된 센서 스냅샷을
+        # 실제 고장으로 보고하지 않기 위함.
         self._cbit_resume_pending = Event()
         self._cbit_resume_generation = 0
         self._external_stop_pending = Event()
@@ -118,13 +130,16 @@ class PLCController:
 
     @property
     def is_connected(self) -> bool:
+        """연결 상태(테스트 모드는 항상 True)."""
         return self.test_mode or self._plc is not None
 
     @staticmethod
     def _error_code(result: int) -> str:
+        """MX Component 결과 코드를 16진 문자열로 바꾼다."""
         return f"0x{result & 0xFFFFFFFF:08X}"
 
     def connect(self) -> None:
+        """ActUtlType COM 객체를 만들고 논리 국번으로 Open한다. 실패 시 PLCError."""
         with self._lock:
             if self.test_mode:
                 print("[PLC TEST] 실제 PLC 연결을 생략합니다.")
@@ -162,6 +177,7 @@ class PLCController:
             self._native_block_read_supported = None
 
     def disconnect(self) -> None:
+        """PLC 연결을 닫는다."""
         with self._lock:
             if self.test_mode:
                 self._test_devices.clear()
@@ -178,6 +194,7 @@ class PLCController:
                 self._native_block_read_supported = None
 
     def _require_connection(self) -> Any:
+        """연결된 COM 객체를 돌려주고, 연결이 없으면 PLCError."""
         if self._plc is None:
             raise PLCError("PLC가 연결되어 있지 않습니다.")
         return self._plc
@@ -214,6 +231,7 @@ class PLCController:
 
     @staticmethod
     def _check_result(result: int, operation: str) -> None:
+        """결과 코드가 0이 아니면 PLCError를 낸다."""
         if result != 0:
             raise PLCError(
                 f"{operation} 실패: {PLCController._error_code(result)}"
@@ -237,6 +255,11 @@ class PLCController:
             return int(value)
 
     def set_device(self, device: str, value: int = 1) -> None:
+        """디바이스 한 워드(또는 비트)를 쓴다.
+
+        종료준비·IBIT·비상정지 중에는 EMERGENCY_ON_COMMAND_ADDRESSES 주소에 1을 쓰는 것을 막는다.
+        쓰기가 성공하면 파워미터 전원 명령 상태를 갱신한다.
+        """
         with self._lock:
             if (self._powerdown_command_inhibit.is_set() and int(value) == 1
                     and device.upper() in EMERGENCY_ON_COMMAND_ADDRESSES):
@@ -266,17 +289,18 @@ class PLCController:
             _record_pm101_command(device, value)
 
     def execute_write_sequence(self, commands) -> None:
-        """Apply ordered device writes in the single MX Component owner thread."""
+        """순서가 정해진 디바이스 쓰기 목록을 MX Component 소유 스레드에서 차례로 실행한다."""
         with self._lock:
             for device, value in commands:
                 self.set_device(str(device), int(value))
 
     def read_device_sequence(self, devices) -> tuple[int, ...]:
-        """Read a coherent pair of tuning busy flags on the COM owner thread."""
+        """튜닝 진행 플래그 한 쌍처럼 함께 봐야 하는 디바이스들을 COM 소유 스레드에서 연속으로 읽는다."""
         with self._lock:
             return tuple(self.get_device(str(device)) for device in devices)
 
     def _read_words_individually(self, start_device: str, count: int) -> list[int]:
+        """연속 워드를 GetDevice로 하나씩 읽는다(가장 안전한 방식)."""
         return [
             self._signed_word(self.get_device(device))
             for device in self._consecutive_devices(start_device, count)
@@ -408,7 +432,10 @@ class PLCController:
         return self.read_int32_block(start_device, 1)[0]
 
     def write_int32(self, start_device: str, value: int) -> None:
-        """signed 32비트 정수를 하위·상위 2워드로 나눠 쓴다."""
+        """signed 32비트 정수를 하위·상위 2워드로 나눠 쓴다.
+
+        주의: 두 워드를 따로 쓰므로 PLC가 그 사이에 읽으면 반쪽만 바뀐 값을 볼 수 있다.
+        """
         if not -0x80000000 <= int(value) <= 0x7FFFFFFF:
             raise ValueError("32비트 정수 범위를 벗어났습니다.")
 
@@ -438,19 +465,25 @@ class QueuedPLCController(PLCController):
 
     @property
     def is_connected(self):
+        """전용 스레드의 연결 성공 여부."""
         return self.test_mode or self._connected.is_set()
 
     def _start_owner(self):
+        """전용 PLC 스레드가 없거나 죽었으면 새로 시작한다."""
         if self._owner_thread is None or not self._owner_thread.is_alive():
             self._owner_thread = Thread(target=self._run_owner,
                                         name="PLC-Commands", daemon=True)
             self._owner_thread.start()
 
     def _invoke(self, method, *args):
+        """요청을 큐에 넣고 결과가 나올 때까지 기다린다(UI 스레드에서는 쓰지 말 것)."""
         return self.submit(method, *args).result()
 
     def submit(self, method, *args, guard=None):
-        """Queue an operation and return immediately; GUI/OCE must not wait here."""
+        """작업을 큐에 넣고 바로 Future를 돌려준다. GUI/OCE 스레드는 여기서 기다리면 안 된다.
+
+        비상 관련 ON 명령은 큐에 들어간 뒤 실행 직전에 가드(종료준비 세대 확인 등)를 다시 검사한다.
+        """
         with self._request_lock:
             if self._closing:
                 raise PLCError("프로그램 종료 중에는 새 PLC 명령을 실행할 수 없습니다.")
@@ -471,6 +504,7 @@ class QueuedPLCController(PLCController):
         return result
 
     def _run_owner(self):
+        """전용 PLC 스레드 본체: COM 초기화, 내부 PLCController 생성, 큐 요청을 순서대로 실행한다."""
         plc = None
         initialized = False
         try:
@@ -535,9 +569,10 @@ class QueuedPLCController(PLCController):
             return self._shutdown_future
 
     def _perform_shutdown(self, plc, off_devices, allow_connect=True):
+        """종료 작업: 출력 전체 OFF(acm_side.turn_off_outputs) 후 연결 해제. OFF 실패 주소가 있으면 PLCError."""
         def phase(name):
             self.shutdown_phase = name
-            # Keep CMD diagnostics without writing an exit log file.
+            # 종료 로그 파일은 쓰지 않고 CMD 진단 출력만 남긴다.
             print(f"[종료] {name}", flush=True)
 
         errors = []
@@ -570,28 +605,37 @@ class QueuedPLCController(PLCController):
             raise PLCError("\n".join(errors))
 
     def connect(self):
+        """전용 스레드에서 연결하고 완료까지 기다린다."""
         return self._invoke("connect")
 
     def disconnect(self):
+        """전용 스레드에서 연결을 끊고 완료까지 기다린다."""
         return self._invoke("disconnect")
 
     def get_device(self, device):
+        """전용 스레드에서 한 워드를 읽는다."""
         return self._invoke("get_device", device)
 
     def set_device(self, device, value=1):
+        """전용 스레드에서 한 워드를 쓴다."""
         return self._invoke("set_device", device, value)
 
     def read_device_block2(self, start_device, count):
+        """전용 스레드에서 연속 워드를 읽는다."""
         return self._invoke("read_device_block2", start_device, count)
 
     def write_device_block2(self, start_device, values):
+        """전용 스레드에서 연속 워드를 쓴다."""
         return self._invoke("write_device_block2", start_device, values)
 
     def read_int32(self, start_device):
+        """전용 스레드에서 DINT 하나를 읽는다."""
         return self._invoke("read_int32", start_device)
 
     def read_int32_block(self, start_device, count):
+        """전용 스레드에서 DINT 여러 개를 읽는다."""
         return self._invoke("read_int32_block", start_device, count)
 
     def write_int32(self, start_device, value):
+        """전용 스레드에서 DINT 하나를 쓴다."""
         return self._invoke("write_int32", start_device, value)

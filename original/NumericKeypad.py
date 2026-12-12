@@ -1,9 +1,12 @@
+"""터치패널용 숫자 키패드 팝업. 입력칸을 누르면 화면 가운데에 숫자 키패드를 띄운다."""
+
 from __future__ import annotations
 import tkinter as tk
 from typing import Callable
 from Design import GradientButton, UIConfig
 
 class NumericKeypad(tk.Toplevel):
+    """숫자 입력용 모달 키패드 창(0~9, 소수점, 부호, 지우기, 닫기, 확인). 최대 12자리."""
     WIDTH = 360
     HEIGHT = 370
     MAX_LENGTH = 12
@@ -19,6 +22,10 @@ class NumericKeypad(tk.Toplevel):
         initial_value: str,
         on_submit: Callable[[str], None],
     ) -> None:
+        """키패드를 만들고 소유 창 가운데에 띄운 뒤 입력을 독점(grab)한다.
+
+        다음 숫자 입력은 기존 값을 대체한다(replace_on_next_input).
+        """
         super().__init__(owner)
         self.owner = owner
         self.on_submit = on_submit
@@ -54,6 +61,7 @@ class NumericKeypad(tk.Toplevel):
         self.after_idle(self.focus_force)
 
     def _create_display(self) -> None:
+        """상단 숫자 표시창을 만든다."""
         display_band = tk.Frame(self.panel, bg=UIConfig.NAVY)
         display_band.place(x=0, y=0, width=self.WIDTH - 4, height=80)
 
@@ -71,6 +79,7 @@ class NumericKeypad(tk.Toplevel):
         ).place(x=12, y=10, width=self.WIDTH - 28, height=60)
 
     def _create_keys(self) -> None:
+        """숫자·기능 키 버튼을 배치한다."""
         key_rows = (
             ("7", "8", "9"),
             ("4", "5", "6"),
@@ -136,6 +145,7 @@ class NumericKeypad(tk.Toplevel):
         text_color: str = UIConfig.NAVY,
         font: tuple = (UIConfig.FONT, 22),
     ) -> None:
+        """지정한 열/행 위치에 키 버튼 하나를 만든다."""
         GradientButton(
             self.panel,
             text,
@@ -152,6 +162,7 @@ class NumericKeypad(tk.Toplevel):
         )
 
     def center_on_owner(self) -> None:
+        """소유 창 가운데에 키패드 위치를 잡는다."""
         self.owner.update_idletasks()
         owner_width = max(self.owner.winfo_width(), UIConfig.WINDOW_W)
         owner_height = max(self.owner.winfo_height(), UIConfig.WINDOW_H)
@@ -160,6 +171,7 @@ class NumericKeypad(tk.Toplevel):
         self.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
 
     def append_digit(self, digit: str) -> None:
+        """숫자 한 자리를 입력한다. 첫 입력이면 기존 값을 대체한다."""
         if self.replace_on_next_input:
             self.buffer = digit
             self.replace_on_next_input = False
@@ -172,6 +184,7 @@ class NumericKeypad(tk.Toplevel):
         self._refresh_display()
 
     def append_decimal(self) -> None:
+        """소수점을 입력한다(한 번만)."""
         if self.replace_on_next_input:
             self.buffer = "0."
             self.replace_on_next_input = False
@@ -183,6 +196,7 @@ class NumericKeypad(tk.Toplevel):
         self._refresh_display()
 
     def toggle_sign(self) -> None:
+        """부호(-)를 붙이거나 뗀다."""
         if self.replace_on_next_input:
             self.buffer = "-"
             self.replace_on_next_input = False
@@ -193,6 +207,7 @@ class NumericKeypad(tk.Toplevel):
         self._refresh_display()
 
     def backspace(self) -> None:
+        """마지막 글자를 지운다. 비면 0."""
         self.replace_on_next_input = False
         self.buffer = self.buffer[:-1]
         if not self.buffer:
@@ -200,9 +215,11 @@ class NumericKeypad(tk.Toplevel):
         self._refresh_display()
 
     def _refresh_display(self) -> None:
+        """표시창을 현재 입력값으로 갱신한다."""
         self.display_var.set(self.buffer)
 
     def submit(self) -> None:
+        """입력값을 on_submit으로 넘기고 창을 닫는다. 숫자가 없으면 0을 넘긴다."""
         value = self.buffer
         if value in ("", "-", ".", "-."):
             value = "0"
@@ -210,6 +227,7 @@ class NumericKeypad(tk.Toplevel):
         self.close()
 
     def handle_keyboard(self, event: tk.Event) -> str | None:
+        """물리 키보드 입력(숫자, ., -, 백스페이스, 엔터, Esc)을 처리한다."""
         if event.char and event.char.isdigit():
             self.append_digit(event.char)
             return "break"
@@ -231,6 +249,7 @@ class NumericKeypad(tk.Toplevel):
         return None
 
     def close(self) -> None:
+        """입력 독점을 풀고 창을 닫는다(중복 호출 안전)."""
         if self._closed:
             return
         self._closed = True
@@ -249,6 +268,7 @@ def attach_numeric_keypad(
     get_value: Callable[[], str],
     set_value: Callable[[str], None],
 ) -> None:
+    """입력 위젯을 누르면 키패드가 뜨도록 연결한다. get_value/set_value로 값을 주고받는다."""
     if getattr(widget, "_numeric_keypad_bound", False):
         return
 

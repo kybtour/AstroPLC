@@ -1,3 +1,12 @@
+"""PLC 자가진단(BIT) 모듈: PBIT(전원 투입 시), IBIT(OCE 요청 시), CBIT(운전 중 1초 주기) 판정과
+SICD 상태 패킷 필드 생성.
+
+- 내부 플래그는 1=정상, 0=불량. ICD로 보낼 때는 0=Good, 1=Fail로 바꾼다(good_fail_bit).
+- 온도: D3070~D3078, 0.1℃ 단위 1워드. 900℃ 이상이면 불량.
+- 히터 현재온도: D3042/D3046. 0℃이거나 300℃ 이상이면 불량.
+- 레이저/파워미터: 레이저 OFF/ON 각각 PM101 3샘플 중앙값 차이가 0.010mW 이상이면 정상.
+"""
+
 import math
 import statistics
 import time
@@ -8,37 +17,40 @@ from Plc_control import PLCController
 
 
 CBIT_CHECK_INTERVAL_SEC = 1.0
-# Do not treat a brief delay in 500-ms status polling as a sensor fault.
-# Real over-limit readings fail on the next successful raw PLC sample.
+# 500ms 상태 폴링이 잠깐 늦어진 것을 센서 고장으로 보지 않는다.
+# 실제 한계 초과 값은 다음 PLC 원시값 읽기 성공 시 바로 불량 처리된다.
 CBIT_TEMPERATURE_MAX_SAMPLE_AGE_SEC = 10.0
-# PLC D3070~D3078 store temperature as one 16-bit word in 0.1 C units.
-# A raw value of 9000 or greater means 900.0 C or higher and must fail.
+# PLC D3070~D3078은 온도를 0.1℃ 단위 16비트 1워드로 저장한다.
+# 원시값 9000 이상(=900.0℃ 이상)은 불량.
 TEMPERATURE_PLC_SCALE = 10
 TEMPERATURE_FAIL_C = 900
 TEMPERATURE_FAIL_RAW = TEMPERATURE_FAIL_C * TEMPERATURE_PLC_SCALE
 
-# Heater process-value sensors use the same 0.1 C scaling as the UI.
-# D3042 = heater 1 PV, D3046 = heater 2 PV.
+# 히터 현재온도(PV) 센서도 UI와 같은 0.1℃ 단위.
+# D3042 = 히터1 PV, D3046 = 히터2 PV.
 HEATER_CURRENT_TEMPERATURE_ADDRESSES = ("D3042", "D3046")
 HEATER_CURRENT_FAIL_C = 300
 HEATER_CURRENT_FAIL_RAW = HEATER_CURRENT_FAIL_C * TEMPERATURE_PLC_SCALE
 
 
 def heater_current_temperature_ok(raw_value) -> bool:
-    """Heater PV is Good except for 0 C or >=520 C."""
+    """히터 현재온도(PV) 판정: 0℃이거나 300℃(HEATER_CURRENT_FAIL_C) 이상이면 불량, 그 외 정상.
+
+    (원래 영문 주석의 '520℃'는 코드 값 300℃와 달라 코드 기준으로 고침.)
+    """
     raw = int(raw_value)
     return raw != 0 and raw < HEATER_CURRENT_FAIL_RAW
 
 
 def temperature_sensor_value_ok(raw_value) -> bool:
-    """Temperature is Good below 900 C, including zero; >=900 C is Fail."""
+    """온도 판정: 900℃ 미만이면 0℃를 포함해 정상, 900℃ 이상이면 불량."""
     raw = int(raw_value)
     return raw < TEMPERATURE_FAIL_RAW
 
 CBIT_SENSOR_KEYS = (
-    "turbulence_chamber_temp_sensor_ok",  # D3070~D3077, 8 thermometers
-    "power_meter_ok",                     # PM101 MEAS freshness when ON; BIT latch when OFF
-    "aerosol_temp_sensor_ok",             # D3078, vapor thermometer
+    "turbulence_chamber_temp_sensor_ok",  # D3070~D3077, 온도계 8개
+    "power_meter_ok",                     # PM101: 전원 ON이면 MEAS 측정값 최신 여부, OFF면 마지막 BIT 결과
+    "aerosol_temp_sensor_ok",             # D3078, 수증기 온도계
 )
 
 def cbit_sensor_status_from_status_cache(
@@ -49,19 +61,19 @@ def cbit_sensor_status_from_status_cache(
     stale_seconds: float = 3.0,
     temperature_stale_seconds: float | None = None,
 ) -> Dict[str, int]:
-    """Judge three CBIT sensors using *existing* status poll reads only.
+    """*기존* 상태 폴링 값만으로 CBIT 센서 3종을 판정한다.
 
-    The normal status worker provides raw PLC words (before UI rounding).
-    The sensor groups must have a successful, recent read. A longer (bounded)
-    window may be selected for slowly-changing temperatures, so transient
-    status polling delays do not look like physical thermometer failures.
-    No PLC I/O, Tk access, or ON/OFF commands happen here.
+    일반 상태 작업 스레드가 UI 반올림 전 PLC 원시 워드를 제공한다. 센서 그룹마다
+    최근에 성공한 읽기가 있어야 한다. 천천히 변하는 온도는 더 긴(상한 있는) 유효시간을
+    쓸 수 있어, 상태 폴링이 잠깐 늦어져도 온도계 고장으로 보이지 않는다.
+    여기서는 PLC 입출력, Tk 접근, ON/OFF 명령을 하지 않는다.
     """
     if now is None:
         now = time.monotonic()
     health = {key: 0 for key in CBIT_SENSOR_KEYS}
 
     def fresh(group: str, maximum_age: float) -> bool:
+        """해당 그룹 값이 maximum_age초 안에 읽힌 것인지."""
         sampled = updated_at.get(group)
         return (
             sampled is not None
@@ -87,8 +99,8 @@ def cbit_sensor_status_from_status_cache(
             pass
 
     if fresh("fast", stale_seconds):
-        # CBIT performs no *TST?; it reads the worker's communication health.
-        # ON: fresh, valid MEAS:POW? (including 0 W). OFF: latest PBIT/IBIT.
+        # CBIT는 *TST?를 보내지 않고 작업 스레드의 통신 상태만 본다.
+        # ON: 최신의 유효한 MEAS:POW?(0W 포함). OFF: 최근 PBIT/IBIT 결과.
         checks = values.get("_cbit_power_meter_health")
         if isinstance(checks, (tuple, list)) and len(checks) == 2:
             health["power_meter_ok"] = int(all(value is True for value in checks))
@@ -97,11 +109,10 @@ def cbit_sensor_status_from_status_cache(
 
 
 def read_cbit_sensor_status(plc) -> Dict[str, int]:
-    """Read-only CBIT checks on the status worker's COM connection.
+    """상태 작업 스레드의 COM 연결로 읽기 전용 CBIT 점검을 한다.
 
-    Apply below-900 C temperature criteria (zero is Good); never switch
-    heaters, lasers, or power meters ON/OFF as part of periodic CBIT.
-    Missing sensor-specific PLC fault bits cannot be inferred from a D read.
+    900℃ 미만 기준(0℃는 정상)을 적용하며, 주기적 CBIT 중에 히터·레이저·파워미터를
+    켜거나 끄지 않는다. 센서별 PLC 고장 비트가 없으므로 D 값만으로는 알 수 없는 고장도 있다.
     """
     health = {key: 0 for key in CBIT_SENSOR_KEYS}
     if getattr(plc, "test_mode", False):
@@ -115,8 +126,8 @@ def read_cbit_sensor_status(plc) -> Dict[str, int]:
     except Exception as error:
         print("[CBIT] 난류 챔버 온도계 읽기 실패:", error)
 
-    # Alternative CBIT path uses the serial worker's health snapshot. Never
-    # send *TST? from a CBIT check, and never require nonzero optical power.
+    # 대체 CBIT 경로는 시리얼 작업 스레드의 상태 스냅샷을 쓴다.
+    # CBIT 점검에서 *TST?를 보내지 않으며, 광출력이 0이 아닐 것을 요구하지도 않는다.
     manager = PlcChecker._pm101_manager
     if manager is not None:
         try:
@@ -138,8 +149,8 @@ def read_cbit_sensor_status(plc) -> Dict[str, int]:
 
     return health
 POWER_METER_STARTUP_DELAY_SEC = 0.5
-POWER_METER_RESPONSE_TIMEOUT_SEC = 9.0  # 3 x 1 s *TST? and possible in-flight measurement
-LASER_MEASUREMENT_RESPONSE_TIMEOUT_SEC = 12.0  # time budget for each 3-sample set
+POWER_METER_RESPONSE_TIMEOUT_SEC = 9.0  # *TST? 1초 x 3회 + 진행 중일 수 있는 측정 1회
+LASER_MEASUREMENT_RESPONSE_TIMEOUT_SEC = 12.0  # 3샘플 1세트당 허용 시간
 LASER_POWER_SAMPLE_COUNT = 3
 LASER_POWER_MIN_DELTA_MW = 0.010
 LASER_ON_STABILIZATION_SEC = 1.0
@@ -289,8 +300,8 @@ PBIT_DEVICE_GROUPS = {
 }
 
 
-# Main HMI PBIT detail list: only active, measured PBIT fields are shown.
-# The display order groups modules; packet indices stay unchanged in build_pbit().
+# 메인 HMI PBIT 상세 목록: 실제로 측정하는 PBIT 항목만 표시한다.
+# 표시 순서는 모듈별로 묶었고, 패킷 인덱스는 build_pbit()에서 그대로 유지한다.
 PBIT_DISPLAY_ITEMS = (
     ("난류모사모듈", "통신 상태", "turbulence_comm_ok"),
     ("난류모사모듈", "FAN 연결 상태", "turbulence_fan_ok"),
@@ -307,38 +318,42 @@ PBIT_DISPLAY_ITEMS = (
 
 
 class PlcChecker:
-    # Assigned by EquipmentUI before running PBIT; no side effects if unconfigured.
+    """PBIT/IBIT/CBIT 실행과 결과 보관, SICD 상태 필드 생성을 담당한다."""
+    # PBIT 실행 전에 EquipmentUI가 지정한다. 지정하지 않으면 아무 영향 없음.
     _pm101_manager = None
 
     @classmethod
     def register_pm101_manager(cls, manager):
+        """PBIT 전에 UI가 PM101 관리자를 등록한다."""
         cls._pm101_manager = manager
 
     def _serial_meter_name(self, label):
+        """'589'/'1064' 표시를 PM101 채널 이름으로 바꾼다."""
         return "laser589" if str(label) == "589" else "laser1064"
 
     def _serial_meter_enabled(self, label, enabled):
+        """PM101 채널 측정을 켜거나 끈다(설정된 경우만)."""
         manager = self._pm101_manager
         name = self._serial_meter_name(label)
         if manager is not None and manager.is_configured(name):
             manager.set_enabled(name, enabled)
 
     def _wait_meter_selftest(self, label):
-        """Wait for a fresh worker *TST? reply after the PLC power-on command.
+        """PLC 전원 ON 명령 뒤 작업 스레드의 새 *TST? 응답을 기다린다.
 
-        No COM configuration or serial timeout is FAIL, not a PLC D read fallback.
-        The serial worker alone owns the COM port, so BIT never blocks Tk/PLC IO.
+        COM 미설정이나 시리얼 시간 초과는 불량이며, PLC D 읽기로 대체하지 않는다.
+        COM 포트는 시리얼 작업 스레드만 쓰므로 BIT가 Tk/PLC 입출력을 막지 않는다.
         """
         manager = self._pm101_manager
         name = self._serial_meter_name(label)
         if manager is None:
-            # Isolated legacy checks without a serial manager use the D path.
+            # 시리얼 관리자 없는 단독(구버전) 점검은 PLC D 경로를 쓴다.
             return None
         if not manager.is_configured(name):
             print(f"[BIT] PM101 {label} COM 포트 미설정: Fail", flush=True)
             return False
-        # PBIT and IBIT use the same *TST? request. The serial worker never
-        # sends a wavelength-setting command as part of diagnostics.
+        # PBIT와 IBIT는 같은 *TST? 요청을 쓴다. 시리얼 작업 스레드는
+        # 진단 중에 파장 설정 명령을 절대 보내지 않는다.
         request = getattr(manager, "request_self_test", None)
         if request is not None and not request(name):
             print(f"[BIT] PM101 {label} *TST? 요청 불가: Fail", flush=True)
@@ -359,6 +374,7 @@ class PlcChecker:
         return False
 
     def _read_meter_for_diagnostic(self, label, plc_address):
+        """진단용 미터 값(mW). 시리얼 관리자가 있으면 그 값, 없으면 PLC DINT를 읽는다."""
         manager = self._pm101_manager
         name = self._serial_meter_name(label)
         if manager is not None and manager.is_configured(name):
@@ -431,6 +447,7 @@ class PlcChecker:
         return self.build_ibit(self.run_diagnostics(verify_fan_rotation=True))
 
     def _cancelled(self) -> bool:
+        """진단 취소 요청(_diagnostic_cancel)이 있는지."""
         event = getattr(self.plc, "_diagnostic_cancel", None)
         return event is not None and event.is_set()
 
@@ -479,8 +496,8 @@ class PlcChecker:
                     if not self._test_setpoint(address, words):
                         passed = False
                 raw[key] = int(passed)
-            # Heater connection is decided by D3042/D3046 PV only.
-            # D3040/D3044 setpoints are never read, written or restored by BIT.
+            # 히터 연결 여부는 D3042/D3046 PV로만 판단한다.
+            # D3040/D3044 설정값은 BIT에서 읽거나 쓰거나 복원하지 않는다.
             raw["turbulence_heater_ok"] = int(self._test_turbulence_heater_currents())
             raw["turbulence_cooler_ok"] = int(self._test_turbulence_cooler_current())
             if verify_fan_rotation:
@@ -532,20 +549,19 @@ class PlcChecker:
                     "aerosol_temp_sensor_ok", "anti_fog_device_ok",
                 )
             ))
-            # Display the same 0=Good, 1=Fail values the ICD PBIT/IBIT
-            # packets contain. Keep the internal positive-good flags unchanged
-            # because they are still needed to aggregate diagnostic results.
+            # ICD PBIT/IBIT 패킷에 들어가는 것과 같은 0=Good, 1=Fail 값을 표시한다.
+            # 내부의 1=정상 플래그는 진단 결과 집계에 아직 필요하므로
+            # 그대로 둔다.
             print("[BIT] 항목별 결과 (ICD 0=양호, 1=불량):",
                   self.diagnostic_results_icd(raw), flush=True)
             return raw
 
     def _collect_laser_power_samples(self, name, measurement, *, sampled_after):
-        """Collect 3 *different* PM101 samples (mW), not 3 reads of one cached value.
+        """PM101 샘플 3개(mW)를 모은다. 캐시된 같은 값을 3번 읽는 것이 아니라 *서로 다른* 측정이어야 한다.
 
-        The serial worker is the sole COM-port owner. During a real run each
-        snapshot includes the MEAS:POW? completion timestamp, so repeated
-        snapshots are ignored until that timestamp advances. The PLC-only
-        fallback is retained for isolated tests and uses DINT mW x 1000.
+        COM 포트는 시리얼 작업 스레드만 쓴다. 스냅샷마다 MEAS:POW? 완료 시각이 있어,
+        그 시각이 바뀔 때까지 같은 스냅샷은 무시한다. PLC 전용 대체 경로는 단독 시험용으로 남아 있으며
+        DINT mW x 1000 값을 쓴다.
         """
         samples = []
         last_update = sampled_after
@@ -557,7 +573,7 @@ class PlcChecker:
             try:
                 if serial_mode:
                     if not manager.is_configured(channel):
-                        break  # a configured manager must not fall back to stale PLC data
+                        break  # 관리자가 설정돼 있으면 오래된 PLC 값으로 대체하면 안 된다
                     snap = manager.snapshot(channel)
                     value = snap.get('mw')
                     updated = snap.get('updated')
@@ -566,7 +582,7 @@ class PlcChecker:
                         samples.append(float(value))
                         last_update = updated
                 else:
-                    # PLC D3060/D3062 are mW x 1000, not directly mW.
+                    # PLC D3060/D3062는 mW가 아니라 mW x 1000 값이다.
                     value = self.plc.read_int32(measurement) / 1000.0
                     if math.isfinite(value) and value >= 0.0:
                         samples.append(value)
@@ -585,14 +601,12 @@ class PlcChecker:
         return samples
 
     def _test_reference_lasers_and_power_meters(self) -> tuple[bool, bool]:
-        """PBIT/IBIT: PM101 self-tests, then sequential OFF/ON delta tests.
+        """PBIT/IBIT: PM101 자가진단 후 레이저별 OFF/ON 차이 시험.
 
-        For each laser: OFF 3 fresh samples -> laser ON -> 1 second settle ->
-        ON 3 fresh samples -> median(ON)-median(OFF) >= 0.010 mW.
-        Only one reference laser is ON at a time. Every attempted output is
-        switched OFF, including failures and cancellation. Power meters remain
-        ON after BIT for continuous self-test/CBIT. No PM101 wavelength setting
-        is sent from BIT.
+        레이저마다: OFF 상태 3샘플 → 레이저 ON → 1초 안정화 → ON 3샘플 →
+        중앙값(ON) - 중앙값(OFF) >= 0.010mW 이면 정상.
+        기준 레이저는 한 번에 하나만 켠다. 시도한 출력은 실패·취소 시에도 모두 끈다.
+        파워미터는 연속 자가진단/CBIT를 위해 BIT 후에도 켜 둔다. BIT에서 PM101 파장 설정은 보내지 않는다.
         """
         laser_results = []
         meter_results = []
@@ -601,7 +615,7 @@ class PlcChecker:
         laser_cleanup_ok = True
         laser_outputs_safe = True
         try:
-            # Preserve current meter-first test sequence for both channels.
+            # 두 채널 모두 현재의 '미터 먼저' 시험 순서를 유지한다.
             for name, laser_on, laser_off, meter_on, meter_off, measurement in PBIT_REFERENCE_LASER_DEVICES:
                 meter_started = False
                 meter_good = False
@@ -612,7 +626,7 @@ class PlcChecker:
                         self._serial_meter_enabled(name, True)
                         meter_started = True
                         selftest = self._wait_meter_selftest(name)
-                        if selftest is None:  # legacy PLC-only fixture
+                        if selftest is None:  # 구버전 PLC 전용 시험 환경
                             if self._wait_diagnostic(POWER_METER_STARTUP_DELAY_SEC):
                                 meter_good = self._read_meter_for_diagnostic(name, measurement) > 0
                         else:
@@ -623,8 +637,8 @@ class PlcChecker:
                 meter_results.append(meter_good)
                 ready_channels.append((name, laser_on, laser_off, measurement, meter_started))
 
-            # Explicitly ensure BOTH reference lasers are OFF before baselines.
-            # A failure here forbids turning either laser ON for this test.
+            # 기준선 측정 전에 두 기준 레이저가 모두 OFF인지 명시적으로 확인한다.
+            # 여기서 실패하면 이번 시험에서 어느 레이저도 켜지 않는다.
             for name, laser_on, laser_off, _, _ in ready_channels:
                 for address, value in ((laser_on, 0), (laser_off, 1)):
                     try:
@@ -641,7 +655,7 @@ class PlcChecker:
                     laser_results.append(False)
                     continue
                 try:
-                    # No laser is on while its OFF baseline is measured.
+                    # OFF 기준선을 잴 때는 어떤 레이저도 켜져 있지 않다.
                     baseline_after = time.monotonic()
                     off_samples = self._collect_laser_power_samples(
                         name, measurement, sampled_after=baseline_after)
@@ -666,7 +680,7 @@ class PlcChecker:
                 except Exception as error:
                     print(f"[BIT laser] {name} check failed: {error}")
                 finally:
-                    # Crucial: OFF this laser *before* next laser's baseline.
+                    # 중요: 다음 레이저의 기준선을 재기 *전에* 이 레이저를 끈다.
                     if started:
                         for address, value in ((laser_on, 0), (laser_off, 1)):
                             try:
@@ -678,7 +692,7 @@ class PlcChecker:
                                 print(f"[BIT laser] {name} OFF failed ({address}): {error}")
                 laser_results.append(laser_good)
         finally:
-            # Reissue OFF for both channels on all exit paths, including errors.
+            # 오류를 포함한 모든 종료 경로에서 두 채널 OFF를 다시 보낸다.
             for name, on, off, _, _ in ready_channels:
                 for address, value in ((on, 0), (off, 1)):
                     try:
@@ -686,8 +700,8 @@ class PlcChecker:
                     except Exception as error:
                         laser_cleanup_ok = False
                         print(f"[BIT laser] final OFF failed ({address}): {error}")
-            # Keep both powered PM101 channels ON for the next CBIT poll.
-            # Explicit UI OFF, emergency and PowerDown still override this.
+            # 다음 CBIT 점검을 위해 전원이 들어간 두 PM101 채널은 켜 둔다.
+            # UI의 명시적 OFF, 비상정지, 종료준비는 여전히 이보다 우선한다.
         active = not self._cancelled()
         return (
             active and len(laser_results) == 2 and all(laser_results) and laser_cleanup_ok,
@@ -889,9 +903,9 @@ class PlcChecker:
         return passed
 
     def _test_turbulence_heater_currents(self) -> bool:
-        """Check both heater PVs without changing outputs or setpoints.
+        """출력이나 설정값을 바꾸지 않고 두 히터의 현재온도(PV)를 점검한다.
 
-        The two PLC words are 0.1 C each; missing/failed readings are Fail.
+        PLC 워드는 각각 0.1℃ 단위이며, 읽기 실패나 값 없음은 불량이다.
         """
         passed = True
         for address in HEATER_CURRENT_TEMPERATURE_ADDRESSES:
@@ -933,6 +947,7 @@ class PlcChecker:
             return False
 
     def _test_temperatures_below_900(self, addresses) -> int:
+        """주소별 온도가 900℃ 미만인지 점검한다. 모두 정상이면 1."""
         passed = True
         for address in addresses:
             try:
@@ -944,10 +959,11 @@ class PlcChecker:
             print(f"[BIT] 온도계 {address}: {'양호' if good else '불량'} (900℃ 이상 Fail)")
         return int(passed)
 
-    # Backward-compatible name; the actual criterion is now temperature < 900 C.
+    # 예전 이름 유지용. 실제 기준은 이제 온도 < 900℃.
     _test_nonzero_temperatures = _test_temperatures_below_900
 
     def _wait_diagnostic(self, seconds: float) -> bool:
+        """seconds초 기다린다. 도중에 진단이 취소되면 False."""
         event = getattr(self.plc, "_diagnostic_cancel", None)
         if event is not None:
             return not event.wait(seconds)
@@ -955,7 +971,7 @@ class PlcChecker:
         return True
 
     def _test_power_meter(self, name, on_address, off_address, measurement) -> bool:
-        """PLC ON -> PM101 *TST?; keep ON for later BIT/CBIT."""
+        """PLC로 미터 전원 ON → PM101 *TST? 자가진단. 이후 BIT/CBIT를 위해 켜 둔다."""
         passed = False
         try:
             with getattr(self.plc, "_lock", nullcontext()):
@@ -969,7 +985,7 @@ class PlcChecker:
                 if selftest is not None:
                     passed = selftest
                 else:
-                    # Only retained for isolated legacy PLC-only test fixtures.
+                    # 구버전 PLC 전용 단독 시험 환경에서만 남겨 둔 경로.
                     deadline = time.monotonic() + POWER_METER_RESPONSE_TIMEOUT_SEC
                     while not self._cancelled():
                         value = self._read_meter_for_diagnostic(name, measurement)
@@ -983,8 +999,8 @@ class PlcChecker:
                             break
         except Exception as error:
             print(f"[BIT] 파워미터 {name} 검사 실패: {error}")
-        # PM101 stays powered/serial-enabled after diagnostics, including
-        # a failed self-test, so the next BIT can retry without power cycling.
+        # 진단 뒤에도(자가진단 실패 포함) PM101 전원과 시리얼은 켜 둬서
+        # 다음 BIT가 전원을 다시 껐다 켜지 않고 재시도할 수 있게 한다.
         if self._cancelled():
             passed = False
         print(f"[BIT] 파워미터 {name}: {'양호' if passed else '불량'} (전원 유지)")
@@ -996,11 +1012,10 @@ class PlcChecker:
         cbit_sensor_status: Optional[Dict[str, int]] = None,
         cbit_suspended: bool = False,
     ) -> Dict[str, int]:
-        """Keep initial PBIT latched; refresh read-only sensor CBIT at 1 Hz.
+        """처음 PBIT 결과는 고정 유지하고, 읽기 전용 센서 CBIT만 1초마다 갱신한다.
 
-        The normal UI/OCE path supplies a cached sensor result so the 30 Hz
-        UDP sender never performs direct PLC I/O. During IBIT the last CBIT
-        result is held without any new self-test.
+        일반 UI/OCE 경로는 캐시된 센서 결과를 넘겨주므로 30Hz UDP 송신기가 PLC를
+        직접 읽지 않는다. IBIT 중에는 새 자가진단 없이 마지막 CBIT 결과를 유지한다.
         """
         if not self.pbit_results_complete():
             self.run_pbit()
@@ -1010,24 +1025,24 @@ class PlcChecker:
             self._cbit_raw = {key: 0 for key in CBIT_SENSOR_KEYS}
         if not cbit_suspended and now >= self._next_cbit_check_time:
             if cbit_sensor_status is not None:
-                # The sensor provider already applies its bounded raw-sample
-                # TTL (10 s for temperatures, 3 s for serial metering). A
-                # transient PLC heartbeat gap must not erase verified normal
-                # temperature readings. Communication is reported separately.
+                # 센서 제공 함수가 이미 원시값 유효시간(온도 10초, 시리얼 측정 3초)을
+                # 적용한다. 일시적인 PLC 하트비트 공백이 확인된 정상
+                # 온도값을 지우면 안 된다. 통신 상태는
+                # 따로 보고한다.
                 status = {
                     key: int(cbit_sensor_status.get(key) in (True, 1))
                     for key in CBIT_SENSOR_KEYS
                 }
                 if cbit_communication_ok is False:
-                    # Do not certify meter status from a disconnected PLC.
+                    # PLC 연결이 끊긴 상태에서는 미터 상태를 정상으로 인정하지 않는다.
                     status["power_meter_ok"] = 0
             elif cbit_communication_ok is False:
                 status = {key: 0 for key in CBIT_SENSOR_KEYS}
             elif cbit_communication_ok is None:
-                # Standalone checker without UI: run at most 1 check per second.
+                # UI 없는 단독 점검기: 최대 1초에 한 번만 점검한다.
                 status = read_cbit_sensor_status(self.plc)
             else:
-                # Communications alone cannot establish sensor connectivity.
+                # 통신만으로는 센서 연결을 확인할 수 없다.
                 status = {key: 0 for key in CBIT_SENSOR_KEYS}
             self._cbit_raw = status
             self._next_cbit_check_time = now + CBIT_CHECK_INTERVAL_SEC
@@ -1109,11 +1124,10 @@ class PlcChecker:
     # ============================================================
 
     def diagnostic_results_icd(self, raw: Dict[str, int]) -> Dict[str, int]:
-        """ICD-facing names and bit values for every active PBIT/IBIT item.
+        """활성 PBIT/IBIT 항목 전체의 ICD 이름과 비트값.
 
-        The internal diagnostic flags are 1=passed and 0=failed, but any
-        user-facing BIT log must instead print ICD values (0=Good, 1=Fail).
-        The actual packet conversion uses good_fail_bit() as well.
+        내부 진단 플래그는 1=정상, 0=불량이지만, 사용자에게 보이는 BIT 로그는
+        ICD 값(0=Good, 1=Fail)으로 출력해야 한다. 실제 패킷 변환도 good_fail_bit()를 쓴다.
         """
         return {
             key: self.good_fail_bit(raw.get(key, 0))
@@ -1496,9 +1510,9 @@ class PlcChecker:
             )
         """
 
-        # Pending/missing IBIT data must not masquerade as 16 PASS values.
-        # The IBIT progress field distinguishes these provisional 1s from a
-        # completed diagnostic; keep reserved bytes as zero per ICD.
+        # 대기 중이거나 없는 IBIT 데이터가 16개 PASS로 보이면 안 된다.
+        # IBIT 진행상태 필드로 이 임시 1(불량)과 완료된 진단을 구분하며,
+        # 예약 바이트는 ICD대로 0으로 둔다.
         pending_ibit = [1] * 16
         for reserved_index in (2, 3, 13, 14, 15):
             pending_ibit[reserved_index] = 0
