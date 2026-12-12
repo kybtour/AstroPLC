@@ -49,6 +49,10 @@ class VaporControlConfig:
     # 연속 N개의 제어 구간(10초)이 모두 목표 범위 안이고 듀티 변경이 없으면 '안정화'로 본다.
     learn_stable_windows: int = 9
     ##### 수정 26.12.11 끝 ###
+    ##### 수정 26.12.12 ###
+    # 안정 상태가 계속되면 이 간격(초)마다 초기값을 다시 학습·저장한다(기존: Start당 1회).
+    learn_update_interval_sec: float = 180.0
+    ##### 수정 26.12.12 끝 ###
 
 
 class VaporControl:
@@ -78,9 +82,13 @@ class VaporControl:
         # 안정화 감지 및 초기값 학습 결과
         self._stable_windows = 0
         self._stable_target = None
-        self._learned_targets = set()
         self._learned_initial = None
         ##### 수정 26.12.11 끝 ###
+        ##### 수정 26.12.12 ###
+        # 제어 경과시간(초)과 목표별 마지막 학습 시각. 같은 목표는 learn_update_interval_sec마다 재학습.
+        self._learn_clock = 0.0
+        self._learned_at = {}
+        ##### 수정 26.12.12 끝 ###
         self._step_state = '초기 대기'
         self._step_reason = ''
         self._step_rate = 0.0
@@ -151,9 +159,17 @@ class VaporControl:
         result, self._learned_initial = self._learned_initial, None
         return result
 
-    def _track_stability(self, target, fog, new_fog, error):
-        """목표 범위 내 + 듀티 변경 없음이 연속되면 안정화로 판단한다(FOG2 단독 운전만)."""
+    def _track_stability(self, target, fog, new_fog, error, dt=None):
+        """목표 범위 내 + 듀티 변경 없음이 연속되면 안정화로 판단한다(FOG2 단독 운전만).
+
+        26.12.12: 안정 상태가 계속되면 learn_update_interval_sec(3분)마다 다시 학습한다.
+        """
         cfg = self.config
+        ##### 수정 26.12.12 ###
+        if dt is None or not math.isfinite(dt) or dt <= 0.0:
+            dt = cfg.interval_sec
+        self._learn_clock += min(dt, cfg.interval_sec * 2.0)  # calculate와 같은 상한
+        ##### 수정 26.12.12 끝 ###
         changed = (set(new_fog) != set(fog) or
                    any(abs(new_fog[no] - fog[no]) >= 0.05 for no in fog))
         usable = (set(fog) == {2} and self._response_confirmed and not changed
@@ -162,10 +178,13 @@ class VaporControl:
             self._stable_target = target
             self._stable_windows = 0
         self._stable_windows = self._stable_windows + 1 if usable else 0
-        if (self._stable_windows >= cfg.learn_stable_windows
-                and target not in self._learned_targets):
-            self._learned_targets.add(target)  # 같은 실행에서 같은 목표는 1회만 학습
+        ##### 수정 26.12.12 ###
+        last = self._learned_at.get(target)
+        due = last is None or self._learn_clock - last >= cfg.learn_update_interval_sec - 1e-6
+        if self._stable_windows >= cfg.learn_stable_windows and due:
+            self._learned_at[target] = self._learn_clock  # 다음 학습은 3분 뒤부터
             self._learned_initial = (target, fog[2])
+        ##### 수정 26.12.12 끝 ###
 
     def calculate(self, *, target, measured, fog_percent, elapsed_sec=None,
                   laser=None):
@@ -177,7 +196,10 @@ class VaporControl:
             target=target, measured=measured, fog_percent=fog_percent,
             elapsed_sec=elapsed_sec, laser=laser)
         fog = {int(no): float(val) for no, val in fog_percent.items()}
-        self._track_stability(float(target), fog, new_fog, error)
+        ##### 수정 26.12.12 ###
+        dt = None if elapsed_sec is None else float(elapsed_sec)
+        self._track_stability(float(target), fog, new_fog, error, dt)
+        ##### 수정 26.12.12 끝 ###
         return new_fog, error
     ##### 수정 26.12.11 끝 ###
 
