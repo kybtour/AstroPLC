@@ -52,14 +52,34 @@ class VaporControlConfig:
     ##### 수정 26.12.12 ###
     # 안정 상태가 계속되면 이 간격(초)마다 초기값을 다시 학습·저장한다(기존: Start당 1회).
     learn_update_interval_sec: float = 180.0
-    # --- FOG1·3 부스트 시작(화면 Start) ---
-    # 부스트 듀티는 FOG2 초기값과 같다(메인 화면 Start에서 설정).
-    # 10초 평균 투과율이 목표 + 이 값(%p) 이하가 되면 FOG1·3을 끈다.
+    # --- FOG3 부스트 시작(화면 Start, v4.0. FOG1은 기구물에 막혀 사용 안 함) ---
+    # 시작 듀티 = 하한 + (FOG2 초기값 x boost_duty_ratio - 하한) x min(1, (100-목표)/boost_full_gap_percent)
+    # 즉 목표투과율이 높을수록(필요한 안개가 적을수록) 부스트를 약하게 한다.
+    boost_full_gap_percent: float = 30.0
+    # 1초 샘플(5개 평균)의 예측 투과율이 목표 + 이 값(%p) 이하가 되면 FOG3을 끈다.
     boost_off_margin_percent: float = 5.0
-    # 부스트 최대 시간(초). 이 시간이 지나면 투과율과 관계없이 FOG1·3을 끄고 일반 제어로 넘어간다.
+    # 목표+여유값 위 이 범위(%p) 안에 들어오면 FOG3을 하한까지 비례로 줄인다. 그 밖에서는 시작 듀티 유지.
+    boost_prop_band_percent: float = 5.0
+    # 비례로 줄일 때의 하한 듀티(%). 12/12 로그 분석상 FOG는 약 12% 이하에서 안개가 거의 안 나온다.
+    boost_duty_floor_percent: float = 12.0
+    # FOG2 초기값에 곱하는 부스트 비율.
+    boost_duty_ratio: float = 1.0
+    # 하강 속도로 이 시간(초) 뒤를 예측해 FOG3을 미리 끈다(이미 뿌린 안개 보정).
+    # v4.0: FOG1/FOG3 정정 후 다시 맞춘 모델(지연 약 5초, 시정수 약 45초)에서는 예측 없이(0초)
+    # 5개 평균만 쓰는 쪽이 도달이 빨라 0으로 둔다.
+    boost_predict_sec: float = 0.0
+    # 정체 판정: 부스트 boost_stall_min_sec 이후, boost_stall_window_sec 동안 하강량이
+    # boost_stall_drop_percent 미만이면 FOG2 초기값 부족으로 보고 일반 제어로 넘긴다.
+    boost_stall_min_sec: float = 90.0
+    boost_stall_window_sec: float = 30.0
+    boost_stall_drop_percent: float = 2.0
+    # 부스트 최대 시간(초). 이 시간이 지나면 투과율과 관계없이 FOG3을 끄고 일반 제어로 넘어간다.
     boost_max_sec: float = 300.0
-    # 부스트 종료 후 FOG2 초기값을 유지하며 목표 범위 진입을 기다리는 최대 시간(초).
-    boost_reach_wait_max_sec: float = 120.0
+    # 부스트 종료 후 FOG2 초기값을 유지하고 단계제어를 쉬는 시간(초). v4.0: 60 → 30초.
+    # 12/12 로그: 종료 직후 오버슈트 구간에서 FOG2를 줄였다가 반등 때 다시 올리며 늦게 수렴함.
+    boost_settle_sec: float = 30.0
+    # 안정 대기 20초 이후에도 목표+여유값보다 높고 10초 하강량이 이 값(%p) 미만이면 바로 일반 제어로 넘긴다.
+    boost_settle_exit_drop_percent: float = 0.5
     ##### 수정 26.12.12 끝 ###
 
 
