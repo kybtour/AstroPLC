@@ -512,6 +512,14 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         # 피드백 세션과 PM101 실시간 감시는 계속 유지된다.
         self._vapor_auto_clear_for_100 = False
         self._vapor_auto_clear_pending = False
+        ##### 수정 26.12.12 ###
+        # FOG1·3 부스트 시작: None(일반 제어) / "boost"(FOG1·3 분사 중) /
+        # "reach"(FOG1·3 OFF 후 FOG2 초기값 유지, 목표 범위 도달 대기)
+        self._vapor_boost_request = False
+        self._vapor_boost_phase = None
+        self._vapor_boost_started_at = None
+        self._vapor_boost_ended_at = None
+        ##### 수정 26.12.12 끝 ###
         # 화면 전용 Start / Dry 작업 식별자. 지연된 콜백의 재시작을 막는다.
         self._vapor_sequence_generation = 0
         self._vapor_dry_job = None
@@ -2523,9 +2531,15 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         try:
             target = float(self.vapor_transmittance_entries[laser].get_value())
             initial = self._load_vapor_initial_duty(target)
+            ##### 수정 26.12.12 ###
+            # 부스트 시작: FOG2와 FOG1·3 모두 CSV 초기값으로 켠다(부스트 듀티 = FOG2 초기값).
+            # FOG1·3은 투과율이 목표+5%p 이하가 되거나 5분이 지나면 자동으로 끈다.
+            boost = target < 100 and initial > 0
             for no in (1, 2, 3):
                 self.vapor_fog_current_boxes[no].set_value(
-                    f"{initial:.3f}" if no == 2 and target < 100 else "0.0")
+                    f"{initial:.3f}" if (no == 2 and target < 100) or boost else "0.0")
+            self._vapor_boost_request = boost
+            ##### 수정 26.12.12 끝 ###
         except (OSError, ValueError, TypeError, OverflowError) as error:
             self._vapor_sequence_pending = False
             self.vapor_sequence_start_button.set_state(False)
@@ -3162,6 +3176,11 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         if self._vapor_auto_enabled:
             self._sync_vapor_control_buttons()
             return
+        ##### 수정 26.12.12 ###
+        # 부스트 요청은 화면 Start 한 번에만 쓰고 바로 지운다.
+        boost_request = bool(getattr(self, "_vapor_boost_request", False))
+        self._vapor_boost_request = False
+        ##### 수정 26.12.12 끝 ###
         if getattr(self, "_oce_vapor_static_hold", False):
             self._sync_vapor_control_buttons()
             return
@@ -3240,6 +3259,15 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         # 첫 조절 전에 완전한 10초 피드백 구간을 새로 시작한다.
         self._vapor_auto_due_at = time.monotonic() + self.vapor_control.config.interval_sec
         self._vapor_auto_active_outputs = None
+        ##### 수정 26.12.12 ###
+        # 화면 Start이고 FOG1~3이 모두 켜졌을 때만 부스트로 시작한다.
+        # OCE 시작, STATIC 복귀, 목표 100%, 운전자가 직접 켠 FOG1·3은 기존 방식 그대로.
+        boost = (boost_request and not from_oce and not preserve_outputs and not fog_off
+                 and all(self.vapor_buttons[f"humidifier{no}"].state for no in (1, 2, 3)))
+        self._vapor_boost_phase = "boost" if boost else None
+        self._vapor_boost_started_at = time.monotonic() if boost else None
+        self._vapor_boost_ended_at = None
+        ##### 수정 26.12.12 끝 ###
         self._vapor_auto_set_readonly(True)
         self._sync_vapor_control_buttons()
         self._set_vapor_auto_status("제어 중")
@@ -3273,6 +3301,12 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
         self._vapor_auto_active_outputs = None
         self._vapor_auto_clear_for_100 = False
         self._vapor_auto_clear_pending = False
+        ##### 수정 26.12.12 ###
+        self._vapor_boost_request = False
+        self._vapor_boost_phase = None
+        self._vapor_boost_started_at = None
+        self._vapor_boost_ended_at = None
+        ##### 수정 26.12.12 끝 ###
         if self.vapor_control is not None:
             self.vapor_control.reset()
         if hasattr(self, "vapor_fog_current_boxes"):
@@ -3342,6 +3376,16 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                 return
         fog_ids = tuple(no for no in (1, 2, 3)
                         if self.vapor_buttons[f"humidifier{no}"].state)
+        ##### 수정 26.12.12 ###
+        # 부스트 중 운전자가 FOG를 직접 끄거나 100% 모드로 바뀌면 부스트를 끝내고 일반 제어로 간다.
+        if (getattr(self, "_vapor_boost_phase", None) == "boost"
+                and (self._vapor_auto_clear_for_100 or fog_ids != (1, 2, 3))):
+            self._vapor_boost_phase = None
+            print("[투과율 부스트] FOG 출력 변경으로 부스트 해제, 일반 제어로 전환")
+        elif (getattr(self, "_vapor_boost_phase", None) == "reach"
+                and (self._vapor_auto_clear_for_100 or fog_ids != (2,))):
+            self._vapor_boost_phase = None
+        ##### 수정 26.12.12 끝 ###
         if not fog_ids and not self._vapor_auto_clear_for_100:
             self.stop_vapor_autocontrol("ON 상태인 FOG가 없습니다.")
             return
@@ -3421,6 +3465,12 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                     self.vapor_control._step_requested = 0.0
                     self.vapor_control._step_change = 0.0
                     self.vapor_control._observe_remaining_sec = 0.0
+                ##### 수정 26.12.12 ###
+                elif self._vapor_boost_step(target, measured, fog_percent, now) is not None:
+                    new_fog, error = self._vapor_boost_last_result
+                    if not self._vapor_auto_enabled:
+                        return
+                ##### 수정 26.12.12 끝 ###
                 else:
                     new_fog, error = self.vapor_control.calculate(
                         target=target, measured=measured, fog_percent=fog_percent,
@@ -3519,13 +3569,112 @@ class EquipmentUI(HeaterTuneMixin, EquipmentUIDesign, tk.Tk):
                       f"관찰잔여={self.vapor_control._observe_remaining_sec:.0f}초 "
                       f"사유={self.vapor_control._step_reason} "
                       f"FOG합={sum(new_fog.values()):.1f}% "
-                      f"FOG출력={[(no, new_fog[no]) for no in fog_ids]} "
+                      f"FOG출력={[(no, new_fog.get(no, 0.0)) for no in fog_ids]} "
                       f"변경={[(address, value) for address, _, _, value, _ in changes] or '없음'}")
             except (ValueError, TypeError, OverflowError, PLCError) as error:
                 self.stop_vapor_autocontrol(str(error))
                 return
         if self._vapor_auto_enabled:
             self._vapor_auto_job = self.after(250, lambda session=self._vapor_auto_session: self._poll_vapor_autocontrol(session))
+
+    ##### 수정 26.12.12 ###
+    def _vapor_hold_step(self, state: str, reason: str) -> None:
+        """단계제어를 쉬는 구간(부스트/도달 대기)의 상태를 분석 로그용으로 채운다."""
+        control = self.vapor_control
+        control._step_state = state
+        control._step_reason = reason
+        control._step_rate = 0.0
+        control._step_requested = 0.0
+        control._step_change = 0.0
+        control._observe_remaining_sec = 0.0
+
+    def _vapor_boost_step(self, target: float, measured: float,
+                          fog_percent: dict, now: float):
+        """FOG1·3 부스트 시작 처리. 부스트/도달 대기 구간이면 (new_fog, error)를 돌려준다.
+
+        1) 부스트: FOG2 = 초기값, FOG1·3 = 초기값(부스트 듀티). 단계제어 안 함.
+           10초 평균 투과율이 목표+boost_off_margin(5%p) 이하가 되거나
+           boost_max_sec(5분)이 지나면 FOG1·3을 OFF(듀티 0)한다.
+        2) 도달 대기: FOG2는 초기값 그대로 두고 목표 +/-허용오차 안에 들어오길 기다린다.
+           목표보다 낮아지거나(감소 필요) 대기 한도가 지나면 일반 단계제어로 넘긴다.
+        일반 제어 구간이면 None을 돌려준다.
+        """
+        phase = getattr(self, "_vapor_boost_phase", None)
+        if phase is None:
+            return None
+        cfg = self.vapor_control.config
+        error = measured - target
+        if phase == "boost":
+            started = self._vapor_boost_started_at
+            elapsed = 0.0 if started is None else now - started
+            reached = error <= cfg.boost_off_margin_percent
+            if reached or elapsed >= cfg.boost_max_sec:
+                if not self._end_vapor_boost():
+                    self._vapor_boost_last_result = ({}, error)
+                    return self._vapor_boost_last_result
+                self._vapor_boost_ended_at = now
+                new_fog = {2: fog_percent[2]} if 2 in fog_percent else {}
+                if reached:
+                    self._vapor_boost_phase = "reach"
+                    self._vapor_hold_step(
+                        "부스트 종료",
+                        f"목표+{cfg.boost_off_margin_percent:g}%p 이하 도달: FOG1·3 OFF "
+                        f"({elapsed:.0f}초)")
+                else:
+                    # 5분 안에 못 내려왔으면 초기값이 부족한 것이므로 바로 일반 제어로 보정한다.
+                    self._vapor_boost_phase = None
+                    self._vapor_hold_step(
+                        "부스트 종료",
+                        f"최대 부스트 {cfg.boost_max_sec:g}초 경과: FOG1·3 OFF, 일반 제어 전환")
+                print(f"[투과율 부스트] FOG1·3 OFF: {self.vapor_control._step_reason}")
+                self._vapor_boost_last_result = (new_fog, error)
+                return self._vapor_boost_last_result
+            self._vapor_hold_step(
+                "부스트",
+                f"FOG1·3 부스트 중 ({elapsed:.0f}/{cfg.boost_max_sec:g}초), "
+                f"목표+{cfg.boost_off_margin_percent:g}%p 이하에서 종료")
+            self._vapor_boost_last_result = (dict(fog_percent), error)
+            return self._vapor_boost_last_result
+        # phase == "reach"
+        ended = self._vapor_boost_ended_at
+        waited = 0.0 if ended is None else now - ended
+        if error > cfg.tolerance_percent and waited < cfg.boost_reach_wait_max_sec:
+            self._vapor_hold_step(
+                "도달 대기",
+                f"FOG2 초기값 유지, 목표 +/-{cfg.tolerance_percent:g}%p 진입 대기 "
+                f"({waited:.0f}/{cfg.boost_reach_wait_max_sec:g}초)")
+            self._vapor_boost_last_result = (dict(fog_percent), error)
+            return self._vapor_boost_last_result
+        self._vapor_boost_phase = None
+        return None
+
+    def _end_vapor_boost(self) -> bool:
+        """부스트 종료: FOG1·3을 OFF하고 듀티 0을 쓴다. FOG2와 FAN은 그대로 둔다."""
+        failed = []
+        for no in (1, 3):
+            name = f"humidifier{no}"
+            if self.write_vapor_command(name, False):
+                button = self.vapor_buttons[name]
+                button.set_state(False)
+                button.set_text(f"Fog {no} OFF")
+            else:
+                failed.append(name)
+        if failed:
+            self.stop_vapor_autocontrol(f"부스트 종료 FOG OFF 명령 실패: {failed}")
+            return False
+        try:
+            for no in (1, 3):
+                self.plc_controller.write_int32(f"D{3200 + (no - 1) * 2}", 0)
+        except PLCError as error:
+            self.stop_vapor_autocontrol(f"부스트 종료 FOG 설정값 0% 쓰기 실패: {error}")
+            return False
+        for no in (1, 3):
+            entry = self.vapor_fog_current_boxes[no]
+            entry.set_value("0.0")
+            self._vapor_dirty_entries.discard(entry)
+        self.sync_vapor_runtime_state()
+        return True
+    ##### 수정 26.12.12 끝 ###
 
     def write_vapor_fog_input_percent(self, fog_no: int, value: str | float) -> bool:
         """FOG 1~3 설정값을 10배 스케일 DINT로 쓴다."""

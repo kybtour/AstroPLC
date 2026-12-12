@@ -52,6 +52,14 @@ class VaporControlConfig:
     ##### 수정 26.12.12 ###
     # 안정 상태가 계속되면 이 간격(초)마다 초기값을 다시 학습·저장한다(기존: Start당 1회).
     learn_update_interval_sec: float = 180.0
+    # --- FOG1·3 부스트 시작(화면 Start) ---
+    # 부스트 듀티는 FOG2 초기값과 같다(메인 화면 Start에서 설정).
+    # 10초 평균 투과율이 목표 + 이 값(%p) 이하가 되면 FOG1·3을 끈다.
+    boost_off_margin_percent: float = 5.0
+    # 부스트 최대 시간(초). 이 시간이 지나면 투과율과 관계없이 FOG1·3을 끄고 일반 제어로 넘어간다.
+    boost_max_sec: float = 300.0
+    # 부스트 종료 후 FOG2 초기값을 유지하며 목표 범위 진입을 기다리는 최대 시간(초).
+    boost_reach_wait_max_sec: float = 120.0
     ##### 수정 26.12.12 끝 ###
 
 
